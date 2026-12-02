@@ -9,9 +9,11 @@ const KEY_ID = process.env.ASC_KEY_ID;
 const ISSUER = process.env.ASC_ISSUER_ID;
 
 function privateKey() {
-  if (process.env.ASC_KEY_P8) return process.env.ASC_KEY_P8;
-  if (process.env.ASC_KEY_PATH) return readFileSync(process.env.ASC_KEY_PATH, 'utf8');
-  throw new Error('Set ASC_KEY_P8 (contents) or ASC_KEY_PATH (file) for the ASC API key.');
+  const raw = process.env.ASC_KEY_P8
+    ?? (process.env.ASC_KEY_PATH ? readFileSync(process.env.ASC_KEY_PATH, 'utf8') : null);
+  if (!raw) throw new Error('Set ASC_KEY_P8 (contents) or ASC_KEY_PATH (file) for the ASC API key.');
+  // Accept raw PEM or base64-of-the-.p8 (matches the Fastfile's tolerance).
+  return raw.includes('PRIVATE KEY') ? raw : Buffer.from(raw, 'base64').toString('utf8');
 }
 
 function jwt() {
