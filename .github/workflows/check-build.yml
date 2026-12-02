@@ -1,0 +1,27 @@
+name: Check TestFlight build
+
+# Poll Apple for the latest build's processing state, using the CI secrets.
+# Dispatch this after an upload to confirm the build reached TestFlight (VALID),
+# without anyone handling the signing key locally.
+on:
+  workflow_dispatch:
+    inputs:
+      bundle_id:
+        description: Bundle id to check
+        default: lv.assistant
+        required: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+      ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+      ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node tools/asc/tf.mjs "${{ inputs.bundle_id }}"

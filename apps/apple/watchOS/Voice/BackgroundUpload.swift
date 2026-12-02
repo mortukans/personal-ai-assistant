@@ -9,7 +9,7 @@ import Foundation
 /// uploads in the foreground and awaits the transcript; this type exists so an upload started just
 /// before backgrounding still completes, and the delegate reattaches to it.
 final class BackgroundUpload: NSObject, @unchecked Sendable {
-    static let identifier = "com.example.assistant.watch.upload"
+    static let identifier = "lv.assistant.watch.upload"
     private static let shared = BackgroundUpload()
     private lazy var session: URLSession = {
         let config = URLSessionConfiguration.background(withIdentifier: Self.identifier)

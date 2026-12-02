@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>$(DEVELOPMENT_LANGUAGE)</string>
+    <key>CFBundleExecutable</key>
+    <string>$(EXECUTABLE_NAME)</string>
+    <key>CFBundleIdentifier</key>
+    <string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleDisplayName</key>
+    <string>Assistant</string>
+    <key>CFBundleName</key>
+    <string>$(PRODUCT_NAME)</string>
+    <key>CFBundlePackageType</key>
+    <string>$(PRODUCT_BUNDLE_PACKAGE_TYPE)</string>
+    <key>CFBundleShortVersionString</key>
+    <string>$(MARKETING_VERSION)</string>
+    <key>CFBundleVersion</key>
+    <string>$(CURRENT_PROJECT_VERSION)</string>
+
+    <!-- Single-target watchOS app (SwiftUI App lifecycle). -->
+    <key>WKApplication</key>
+    <true/>
+    <!-- Companion iOS app bundle id. -->
+    <key>WKCompanionAppBundleIdentifier</key>
+    <string>lv.assistant</string>
+    <!-- Independence: the watch app runs without the iPhone app installed. -->
+    <key>WKRunsIndependentlyOfCompanionApp</key>
+    <true/>
+
+    <!-- REQUIRED on the WATCH target or recording is silent/denied. -->
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Used to capture your spoken requests on your watch.</string>
+
+    <!-- Configurable backend base URL (overridable in the watch's settings). -->
+    <key>ASSISTANT_BACKEND_URL</key>
+    <string>http://localhost:8077</string>
+
+    <!-- Remote notifications for silent-push refetch. -->
+    <key>WKBackgroundModes</key>
+    <array>
+        <string>remote-notification</string>
+    </array>
+
+    <!-- Allow the localhost dev backend over HTTP. Remove for production (HTTPS only). -->
+    <key>NSAppTransportSecurity</key>
+    <dict>
+        <key>NSAllowsLocalNetworking</key>
+        <true/>
+    </dict>
+</dict>
+</plist>
