@@ -269,7 +269,16 @@ paths:
     post:
       tags: [integrations]
       parameters: [{ name: provider, in: path, required: true, schema: { type: string } }]
-      responses: { "200": { description: OAuth start (phase 3 stub), content: { application/json: { schema: { type: object, properties: { authorize_url: { type: string }, state: { type: string } } } } } }
+      responses:
+        "200":
+          description: OAuth start (phase 3 stub)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  authorize_url: { type: string }
+                  state: { type: string }
   /v1/integrations/{provider}/{connection_id}:
     delete:
       tags: [integrations]
