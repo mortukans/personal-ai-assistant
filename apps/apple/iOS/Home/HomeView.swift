@@ -1,0 +1,118 @@
+import SwiftUI
+import AssistantKit
+
+/// Home: assistant + watch + PC health, pending approvals, recent tasks.
+struct HomeView: View {
+    @EnvironmentObject private var model: AppModel
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("Health") {
+                    HealthRow(title: "Assistant backend",
+                              detail: model.health.map { "v\($0.version)" } ?? model.config.baseURL.host() ?? "—",
+                              ok: model.health != nil,
+                              icon: "server.rack")
+                    HealthRow(title: "PC worker",
+                              detail: workerSummary,
+                              ok: model.workers.contains { $0.isOnline() },
+                              icon: "desktopcomputer")
+                    HealthRow(title: "This iPhone",
+                              detail: model.me?.device?.name ?? "Paired",
+                              ok: model.authState == .paired,
+                              icon: "iphone")
+                    HealthRow(title: "Apple Watch",
+                              detail: watchSummary,
+                              ok: model.devices.contains { $0.type == .watch && $0.isActive },
+                              icon: "applewatch")
+                }
+
+                if !model.pendingApprovals.isEmpty {
+                    Section("Pending approvals") {
+                        ForEach(model.pendingApprovals) { approval in
+                            ApprovalCard(approval: approval,
+                                         taskContext: context(for: approval.taskId)) { decision in
+                                await decide(approval, decision)
+                            }
+                            .listRowInsets(EdgeInsets())
+                            .listRowBackground(Color.clear)
+                        }
+                    }
+                }
+
+                Section("Recent tasks") {
+                    if model.taskStore.tasks.isEmpty {
+                        ContentUnavailableView("No tasks yet", systemImage: "tray",
+                                               description: Text("Start one from the Assistant tab."))
+                    } else {
+                        ForEach(model.taskStore.tasks.prefix(5)) { task in
+                            NavigationLink(value: task.id) { TaskRow(task: task) }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Home")
+            .navigationDestination(for: String.self) { id in TaskDetailView(taskId: id) }
+            .refreshable { await model.refreshAll() }
+        }
+    }
+
+    private var workerSummary: String {
+        guard let w = model.workers.first else { return "Not paired" }
+        return w.isOnline() ? "Online · \(w.platform)" : "Last seen \(Format.ago(w.lastHeartbeat))"
+    }
+    private var watchSummary: String {
+        model.devices.first { $0.type == .watch }.map { "Last seen \(Format.ago($0.lastSeenAt))" } ?? "Not paired"
+    }
+
+    private func context(for taskId: String) -> (worker: String?, project: String?, branch: String?) {
+        let task = model.taskStore.tasks.first { $0.id == taskId }
+        let worker = model.workers.first { $0.id == task?.workerId }?.name
+        let project = model.projects.first { $0.id == task?.projectId }?.displayName
+        let branch = model.taskStore.detailByID[taskId]?.branch
+        return (worker, project, branch)
+    }
+
+    private func decide(_ approval: Approval, _ decision: ApprovalDecision) async {
+        do {
+            _ = try await model.session.api.decideApproval(approval.id, decision: decision, nonce: approval.nonce)
+            await model.taskStore.loadDetail(approval.taskId)  // re-fetch authoritative state
+        } catch {
+            // A 409 (stale/expired/replayed) refreshes the card; never assume success.
+            await model.taskStore.loadDetail(approval.taskId)
+        }
+    }
+}
+
+private struct HealthRow: View {
+    let title: String; let detail: String; let ok: Bool; let icon: String
+    var body: some View {
+        HStack {
+            Image(systemName: icon).frame(width: 28)
+            VStack(alignment: .leading) {
+                Text(title)
+                Text(detail).font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer()
+            Image(systemName: ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                .foregroundStyle(ok ? .green : .orange)
+                .accessibilityLabel(ok ? "healthy" : "attention needed")
+        }
+    }
+}
+
+struct TaskRow: View {
+    let task: AssistantTask
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(task.instruction).lineLimit(2)
+            HStack {
+                StateChip(state: task.state)
+                if task.peakRisk.isSensitive { RiskBadge(risk: task.peakRisk) }
+                Spacer()
+                Text(Format.ago(task.updatedAt)).font(.caption2).foregroundStyle(.secondary)
+            }
+        }
+        .padding(.vertical, 2)
+    }
+}

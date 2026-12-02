@@ -1,0 +1,236 @@
+# Apple apps (iPhone + Apple Watch)
+
+SwiftUI source for the Personal AI Assistant iOS and watchOS apps, plus the shared `AssistantKit`
+Swift package. **This must be built on a Mac in Xcode** — it was authored on Windows and is not
+compiled here. The code is written to real, buildable quality (Swift 6 / SwiftUI, `App` lifecycle),
+but you must assemble the Xcode project and targets as described below (an `.xcodeproj` is a binary
+Xcode artifact that cannot be generated off-Mac).
+
+> **Device honesty.** The target device is the **Apple Watch SE (2nd gen, 2022)**. Its **last
+> supported OS is watchOS 26; watchOS 27 (2026) drops this device** — it is on its final major OS.
+> We therefore set the **watchOS deployment target to 10.0** and the **iOS deployment target to
+> 17.0** for maximum reach, and avoid watchOS 27 APIs. (Pairing a watchOS 26 watch needs iOS 26 on
+> the phone, but the iOS app itself still installs on iOS 17+.)
+
+---
+
+## 1. File tree
+
+```
+apps/apple/
+├─ README.md                      ← this file
+├─ AssistantKit/                  ← shared Swift Package (platform-agnostic; no SwiftUI/UIKit)
+│  ├─ Package.swift               ← iOS 17 / watchOS 10 / macOS 14 (macOS = test host only)
+│  ├─ Sources/AssistantKit/
+│  │  ├─ AppConfig.swift          ← configurable backend URL + Wire (JSON/date coders)
+│  │  ├─ AssistantSession.swift   ← bundles config + tokens + APIClient + SSEClient
+│  │  ├─ TaskStore.swift          ← @MainActor ObservableObject; truthful state reconstruction
+│  │  ├─ SubmissionOutcome.swift  ← honest submit results (WATCH-02 no false submission)
+│  │  ├─ Models/
+│  │  │  ├─ Enums.swift           ← TaskState, TaskType, Capability, RiskClass, EventType, ApprovalDecision
+│  │  │  ├─ JSONValue.swift       ← type-erased JSON for event payloads
+│  │  │  ├─ Task.swift            ← AssistantTask, TaskCreate, TaskDetail
+│  │  │  ├─ Event.swift           ← Event, EventCreate
+│  │  │  ├─ CodingResult.swift    ├─ Approval.swift  ├─ Device.swift  ├─ Worker.swift
+│  │  │  ├─ Project.swift  ├─ Conversation.swift  └─ Auth.swift (TokenPair, Me, pairing, Health, Transcription)
+│  │  ├─ Networking/
+│  │  │  ├─ APIClient.swift       ← every endpoint; Bearer injection; 401→refresh retry
+│  │  │  ├─ APIError.swift        ← typed errors (incl. .offline)
+│  │  │  ├─ Transport.swift       ← URLSession seam (testable)
+│  │  │  └─ SSEClient.swift       ← Server-Sent-Events for live task events (iOS)
+│  │  ├─ Auth/
+│  │  │  ├─ TokenStore.swift      ← KeychainTokenStore (Security) + InMemoryTokenStore
+│  │  │  └─ TokenProvider.swift   ← actor; one-refresh-at-a-time; self-refresh
+│  │  ├─ Voice/VoiceInput.swift   ← VoiceFallbackPolicy (VOICE-01, pure/testable)
+│  │  └─ Connectivity/
+│  │     ├─ WatchSnapshot.swift          ← opportunistic phone→watch snapshot type
+│  │     └─ WatchSnapshotPublisher.swift ← updateApplicationContext push (phone or watch)
+│  └─ Tests/AssistantKitTests/
+│     ├─ Fixtures/ (coding-result / event-stream / task-create .json — copied from contracts/fixtures)
+│     ├─ Support/StubTransport.swift
+│     ├─ ModelCodableTests.swift  ├─ APIClientTests.swift  ├─ TaskStoreStateTests.swift
+│     ├─ VoiceFallbackTests.swift ├─ SubmissionPolicyTests.swift └─ WatchSnapshotTests.swift
+│
+├─ iOS/                           ← iOS App target source (SwiftUI)
+│  ├─ App/ (AssistantApp @main, AppModel, RootView, PushDelegate)
+│  ├─ Connectivity/PhoneConnectivity.swift
+│  ├─ Home/HomeView.swift
+│  ├─ Assistant/ (AssistantView, ChatViewModel)
+│  ├─ Tasks/ (TasksView, TaskDetailView, StatusTimelineView)
+│  ├─ Diff/DiffReviewView.swift
+│  ├─ Projects/ProjectsView.swift
+│  ├─ Connections/ConnectionsView.swift
+│  ├─ Settings/SettingsView.swift   (+ DiagnosticsView)
+│  ├─ Onboarding/OnboardingView.swift (pairing: code + expiry; device-key seam)
+│  ├─ Voice/ (AudioRecorder [AVFoundation], RecordingIndicator)
+│  ├─ Components/ (Badges, ApprovalCard)
+│  ├─ Support/Formatting.swift
+│  └─ Resources/Info-iOS.sample.plist
+│
+└─ watchOS/                       ← Watch App target source (independent)
+   ├─ App/ (WatchApp @main, WatchModel, WatchDelegate, Haptics)
+   ├─ Connectivity/WatchConnectivityManager.swift
+   ├─ Voice/ (WatchVoiceRecorder, AudioRecorderControllerPresenter, BackgroundUpload)
+   ├─ Views/ (WatchRootView [+pairing], WatchMicView, WatchTasksView, WatchApprovalsView)
+   ├─ Intents/TalkIntent.swift         (App Intent entry point + Shortcut)
+   ├─ Complication/AssistantComplication.swift  (WidgetKit — belongs to a Widget Extension target)
+   ├─ Support/WatchFormatting.swift
+   └─ Resources/Info-watch.sample.plist
+```
+
+---
+
+## 2. Xcode assembly (≈ 10 minutes)
+
+1. **Create the app project.** Xcode → New → App. Interface **SwiftUI**, Language **Swift**. Set the
+   iOS **deployment target to 17.0**. Choose your Team and a bundle id, e.g. `com.yourco.assistant`.
+2. **Add the watchOS target.** File → New → Target → **Watch App** (SwiftUI; _not_ "Watch App with
+   New Companion iOS App" since you already have the iOS app — use "Watch App for iOS App" so they
+   pair). Set its **deployment target to 10.0**.
+3. **Make the watch app independent.** Select the **Watch App** target → **General → Deployment
+   Info → enable "Supports Running Without iOS App Installation."** (If you hand-edit instead, the
+   historical plist key is `WKRunsIndependentlyOfCompanionApp` — prefer the toggle.)
+4. **Add the AssistantKit package.** File → Add Package Dependencies → **Add Local…** → select
+   `apps/apple/AssistantKit`. Add the `AssistantKit` library product to **both** the iOS App target
+   and the Watch App target (Frameworks, Libraries, and Embedded Content).
+5. **Add the source files to the right targets:**
+   - Everything under `iOS/` → iOS App target only.
+   - Everything under `watchOS/` → Watch App target only, **except**
+     `watchOS/Complication/AssistantComplication.swift`.
+   - `WatchSnapshotPublisher`/`WatchSnapshot` live in AssistantKit, so both apps get them for free.
+6. **Complication (optional).** Add a **Widget Extension** target (watchOS), add `AssistantKit` to
+   it, and move `AssistantComplication.swift` into **that** target. It has its own `@main`; keep it
+   out of the Watch App target (two `@main`s won't compile). Configure an **App Group**
+   (`group.com.yourco.assistant`) shared by the Watch App and the extension, and update the suite
+   name in `SharedState`.
+7. **Info.plist keys** (see the two `*.sample.plist` files for exact values):
+   - iOS target: `NSMicrophoneUsageDescription`; `UIBackgroundModes` = `remote-notification`,
+     `fetch`; `ASSISTANT_BACKEND_URL`; (dev only) `NSAppTransportSecurity → NSAllowsLocalNetworking`.
+   - **Watch target: `NSMicrophoneUsageDescription` MUST be here** (the independent app records on
+     the watch); `ASSISTANT_BACKEND_URL`; `WKBackgroundModes` = `remote-notification`; (dev only)
+     the ATS local-networking exception.
+8. **Capabilities.** iOS target: **Push Notifications** + Background Modes (Remote notifications,
+   Background fetch). Both targets: **Keychain Sharing** is *not* required (phone and watch keep
+   separate sessions by design); only add a shared Keychain Access Group if you later want a shared
+   session (then set `accessGroup` in `KeychainTokenStore`).
+9. **Signing / bundle ids (placeholders to replace):**
+   - iOS: `com.yourco.assistant`   ·   Watch App: `com.yourco.assistant.watchkitapp`
+   - Widget ext: `com.yourco.assistant.watchkitapp.complication`
+   - Keychain service strings in `AppModel`/`WatchModel`: `com.example.assistant.*` → your ids.
+   - App Group + background upload identifier `com.example.assistant.watch.upload`.
+10. **Backend URL.** Default is `http://localhost:8077` (dev). Override per build via the
+    `ASSISTANT_BACKEND_URL` Info.plist value, or at runtime in **Settings** (persisted; takes effect
+    next launch). For a real device pointing at your Mac, use the Mac's LAN IP and keep HTTPS for
+    anything but localhost (remove the ATS exception).
+
+### Build & test
+- Open the project in Xcode on a Mac; select the iOS or Watch scheme and Run.
+- Unit tests: `cd apps/apple/AssistantKit && swift test` (runs on the Mac host, no simulator), or run
+  the `AssistantKitTests` scheme in Xcode. These cover the client-side logic without a device.
+
+---
+
+## 3. Architecture & invariants honored
+
+- **Independent watch.** The Watch App authenticates and fetches directly over `URLSession`
+  (`AssistantSession` with its own Keychain session). **WatchConnectivity is opportunistic only** —
+  `updateApplicationContext` pushes the latest snapshot phone→watch, clearly labeled possibly-stale;
+  it is never the data source. Everything works with the phone absent.
+- **No false success.** `TaskStore.verifiedOutcome(for:)` reports success **only** when the server
+  task state is `completed` *and* a machine-verified `CodingResult` (`status == completed`) is
+  present. A completed task without a verified result shows "verifying…", never a green checkmark.
+  `TaskState.Lifecycle` distinguishes **drafted / submitted / executing / succeeded / failed**.
+- **Truthful submission (WATCH-02).** `SubmissionOutcome` only reports `.submitted` when the server
+  acknowledged. Offline → `.failedOffline` (or `.queuedLocally` when the caller opts in); the watch
+  shows "Offline — not sent" and never pretends.
+- **Transparency.** Tasks and approvals show the exact **machine / project / branch** they run under
+  (`ExecutionContextRow`). Approvals show the exact action, the risk class, an expiry countdown, and
+  the action fingerprint; **deny-on-expiry** disables the buttons when the timer hits zero.
+- **git_push etc.** Sensitive capabilities are flagged; the diff screen is review-only and states
+  that commit/push need a separate, fresh approval. The client never implies git_write.
+- **Idempotency.** `TaskCreate` carries a `client_request_id`; "Retry" creates a **new** task with a
+  fresh key (never a silent re-run). The event cursor (`?after=<sequence>`) makes event catch-up
+  lossless and de-duplicated.
+- **Auth.** Tokens live in the **Keychain** (`AfterFirstUnlockThisDeviceOnly`, device-only). A 401 on
+  an authenticated call triggers exactly one refresh-and-retry (collapsed by the `TokenProvider`
+  actor); a failed refresh clears the session and routes to onboarding.
+- **Voice (VOICE-01).** `VoiceFallbackPolicy` (pure, tested) decides voice vs. text: mic denied /
+  unavailable / feature off → **text entry only**, with copy. Recording caps duration; a transcript
+  is shown for review and **never auto-submitted**.
+- **Accessibility.** Dynamic Type (text styles throughout), VoiceOver labels/values on chips,
+  approvals, timeline, recorder; non-colour cues (lock glyph for sensitive risk, "Recording" label);
+  TTS is mutable (no-audio mode).
+- **No secrets in clients.** No bearer tokens or API keys in source. STT/TTS run server-side; the
+  client only uploads audio and plays returned audio. Backend URL is configurable.
+
+---
+
+## 4. Test coverage vs. hardware-only
+
+**Covered by `AssistantKitTests` (run on the Mac host, no device):**
+
+| Area | Test file | IDs / invariants |
+|---|---|---|
+| Model Codable vs. contract fixtures | `ModelCodableTests` | enum raw values, capability→risk map, approval deny-on-expiry, unknown-event tolerance |
+| APIClient request building + 401 refresh | `APIClientTests` | **AUTH-02**; path/method/headers/body; query & event cursor; 409 conflict (**APR-01/02** surface); multipart upload shape |
+| View-model state transitions | `TaskStoreStateTests` | drafted→submitted→executing→succeeded/failed; **no false success**; lossless event merge; **WATCH-02** offline keeps draft |
+| Voice fallback | `VoiceFallbackTests` | **VOICE-01** (granted/undetermined/denied/disabled/no-hardware) |
+| Submission honesty | `SubmissionPolicyTests` | **WATCH-02** at policy level |
+| Opportunistic snapshot | `WatchSnapshotTests` | WC application-context round trip, staleness, worker online window |
+
+**Hardware- / device-only (cannot be unit-tested here):**
+
+- **WATCH-01 / WATCH-03** — real on-wrist mic capture, haptics, upload timing, the SE 2 battery/perf
+  envelope, and complication rendering. Require a physical Apple Watch SE (2nd gen).
+- **Real audio** — AVAudioRecorder / `presentAudioRecorderController` capture, metering, and TTS
+  playback need a device/simulator with audio.
+- **APNs / PUSH-01 end-to-end** — silent-push delivery and background wake are device + APNs. The
+  refetch *logic* (`handlePushRefetch` / `backgroundRefresh`) is present and deterministic; delivery
+  is not unit-testable.
+- **PAIR-01 full flow** — depends on the live backend pairing endpoints and a real device keypair
+  (see the `DeviceKey` VERIFY item).
+- Live SSE streaming against a real server (the parser is covered indirectly; a socket is not).
+
+---
+
+## 5. `// XCODE:` items (project wiring you must do on the Mac)
+
+- Enable **"Supports Running Without iOS App Installation"** on the Watch App target (step 3).
+- Set **Info.plist** keys per target, incl. **`NSMicrophoneUsageDescription` on the watch target**
+  (step 7); add Push Notifications + Background Modes capabilities (step 8).
+- Put `AssistantComplication.swift` in a **Widget Extension** target only; configure an **App Group**
+  and update `SharedState` suite name (step 6).
+- Replace **bundle-id / keychain-service / App-Group / background-session** placeholders
+  (`com.example.assistant.*`, `group.com.example.assistant`, `com.example.assistant.watch.upload`).
+- `KeychainTokenStore(accessGroup:)` — only set if you intend a shared phone/watch session.
+- `PushDelegate.didRegisterForRemoteNotifications…` — register the device token with the backend once
+  a push-token endpoint exists (not in the current contract).
+
+## 6. `// VERIFY:` items (confirm on-device or when the backend grows)
+
+- **Device keypair.** `OnboardingView.DeviceKey` / `WatchPairingView` use a stub public key. Replace
+  with CryptoKit `SecureEnclave.P256.Signing.PrivateKey` (fallback `P256`); send the base64 public
+  key, keep the private key in the Secure Enclave/Keychain.
+- **`presentAudioRecorderController`** lives on `WKInterfaceController`; using it from a pure SwiftUI
+  watch app needs a hosted controller. We default to `WatchVoiceRecorder` (AVAudioRecorder); the
+  presenter is provided for teams that add a `WKInterfaceController` host.
+- **Background upload** (`BackgroundUpload`, `WatchDelegate` URL-session case) — the transcription
+  response for an upload started before backgrounding arrives via the session delegate; wire
+  `urlSession(_:task:didCompleteWithError:)` / `didReceive data` when you move uploads off the
+  foreground path. The foreground push-to-talk flow awaits the transcript inline and is complete.
+- **Mic plist placement** — if watch recording is silent, check `NSMicrophoneUsageDescription` is on
+  the **watch** target and the grant was given on the watch.
+- **Diff artifact fetch** (`DiffReviewView`) — the contract exposes `diff-ref:` blob refs but no
+  fetch endpoint yet; the file-level summary shown is what the contract guarantees. Wire the patch
+  fetch when an endpoint exists.
+- **Providers / export / delete** (`ConnectionsView`, `SettingsView`) — phase-3 integration connect
+  and data export/delete have no contract endpoints yet; buttons are present and disabled/stubbed.
+- **Watch auto-install** alongside the iOS app is "expected, verify on device" — not promised.
+
+---
+
+## 7. TestFlight notes (from the research sheet)
+
+Internal testers up to 100 (no Beta App Review); external up to 10,000 (first build per version needs
+Beta App Review). Builds expire after 90 days. The watch app auto-installing alongside the iOS app is
+expected but should be verified on-device, not promised.

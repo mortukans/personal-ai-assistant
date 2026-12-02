@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://personal-ai-assistant/contracts/events/event-envelope.schema.json",
+  "title": "Event envelope",
+  "type": "object",
+  "required": ["event_id", "task_id", "sequence", "type", "occurred_at"],
+  "additionalProperties": false,
+  "properties": {
+    "event_id": { "type": "string", "description": "UUIDv4" },
+    "task_id": { "type": "string", "description": "UUIDv4 of the owning task" },
+    "sequence": { "type": "integer", "minimum": 1, "description": "Monotonic per-task server sequence. Clients reconnect with ?after=<sequence>." },
+    "type": {
+      "type": "string",
+      "enum": [
+        "task.created", "task.validated", "task.queued", "task.claimed",
+        "task.started", "task.progress", "task.analyzing", "task.modifying",
+        "task.test_run.completed", "task.awaiting_approval", "task.approval.decided",
+        "task.diff.ready", "task.completed", "task.failed", "task.canceled"
+      ]
+    },
+    "occurred_at": { "type": "string", "format": "date-time" },
+    "payload": { "type": "object", "description": "Type-specific; e.g. {passed:81,failed:0} for task.test_run.completed" },
+    "visibility": { "type": "string", "enum": ["owner"], "default": "owner" }
+  }
+}

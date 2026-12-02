@@ -1,0 +1,96 @@
+"""FastAPI application entrypoint.
+
+Lifespan creates the SQLite schema (WAL), ensures the blob dir exists, registers
+secrets for log redaction, and mounts every router. ``GET /health`` is public.
+"""
+
+from __future__ import annotations
+
+import uuid
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, Request
+
+from . import __version__
+from .config import get_settings
+from .db import init_db
+from .errors import install_error_handlers
+from .logging_config import (
+    client_request_id_var,
+    get_logger,
+    register_secret,
+    setup_logging,
+    task_id_var,
+    trace_id_var,
+)
+from .routers import (
+    approvals,
+    audio,
+    auth,
+    conversations,
+    devices,
+    health,
+    integrations,
+    projects,
+    tasks,
+    workers,
+)
+
+log = get_logger("app")
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    settings = get_settings()
+    setup_logging(settings.log_format, settings.log_level)
+    # Register configured secrets so they are masked if ever logged (PRIV-02).
+    for name in ("anthropic_api_key", "openai_api_key", "elevenlabs_api_key"):
+        register_secret(getattr(settings, name, ""))
+    settings.blob_path.mkdir(parents=True, exist_ok=True)
+    init_db()
+    log.info("backend ready on port %s", settings.backend_port)
+    yield
+
+
+def create_app() -> FastAPI:
+    settings = get_settings()
+    app = FastAPI(
+        title="Personal AI Assistant — Orchestration API",
+        version=__version__,
+        lifespan=lifespan,
+    )
+    install_error_handlers(app)
+
+    @app.middleware("http")
+    async def _bind_context(request: Request, call_next):
+        trace = request.headers.get("x-request-id") or str(uuid.uuid4())
+        token = trace_id_var.set(trace)
+        task_tok = task_id_var.set(None)
+        crid_tok = client_request_id_var.set(None)
+        try:
+            response = await call_next(request)
+        finally:
+            trace_id_var.reset(token)
+            task_id_var.reset(task_tok)
+            client_request_id_var.reset(crid_tok)
+        response.headers["x-request-id"] = trace
+        return response
+
+    app.include_router(health.router)
+    app.include_router(auth.router)
+    app.include_router(devices.router)
+    app.include_router(workers.router)
+    app.include_router(projects.router)
+    app.include_router(conversations.router)
+    app.include_router(audio.router)
+    app.include_router(tasks.router)
+    app.include_router(approvals.router)
+    app.include_router(integrations.router)
+
+    if settings.enable_dev_routes:
+        app.include_router(auth.dev_router)
+
+    return app
+
+
+app = create_app()

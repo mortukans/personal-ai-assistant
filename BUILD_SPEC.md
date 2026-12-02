@@ -1,0 +1,128 @@
+# BUILD_SPEC — Authoritative cross-component contract
+
+Every component (backend, PC worker, iOS, watchOS) MUST conform to this file. When in doubt, this file and `contracts/` win over prose in any component README.
+
+## 0. Principles (from the v1.1 review)
+
+- The **backend is the policy authority**. Clients (iPhone/Watch) are untrusted. The worker is a separate high-risk execution environment. **Model output is untrusted instructions** until checked against policy.
+- **An LLM can request an action but cannot authorize its own action.** Every side-effecting action is gated by policy + (for high risk) explicit human approval.
+- **No false success.** "Completed" is only reported after the worker returns machine-verified evidence (exit codes, diffs, test output) and the server persists it.
+- **Idempotency everywhere.** A network timeout must never cause a duplicate destructive execution.
+- **No secrets in clients, logs, prompts, or git.** API keys live in the backend secret store; device/worker credentials in OS keychains.
+
+## 1. Transport & versioning
+
+- Base URL: `/v1`. JSON over HTTPS. Dev: `http://localhost:8077`.
+- Auth: `Authorization: Bearer <token>`.
+  - **Device session token** — issued to a paired iPhone/Watch after pairing. Device-bound, short-lived access token + rotating refresh token.
+  - **Worker token** — issued to a paired PC worker; distinct scope (`worker:*`). Worker makes only **outbound** calls.
+- All list endpoints are owner-scoped: a caller only ever sees its own user's resources. Cross-user access → `403`, no metadata leak.
+- Errors: RFC-7807-ish JSON `{ "error": { "code": "...", "message": "...", "request_id": "..." } }` with proper HTTP status (`401` unauth, `403` forbidden, `404` not found, `409` conflict/idempotency, `422` validation, `429` rate-limit).
+
+## 2. Canonical enums (use these exact string values everywhere)
+
+### Task state machine
+`created → validated → queued → claimed → running → awaiting_approval → running → completed | failed | canceled | expired`
+
+States: `created`, `validated`, `queued`, `claimed`, `running`, `awaiting_approval`, `completed`, `failed`, `canceled`, `expired`.
+
+### Task types
+`coding.request`, `assistant.query`.
+
+### Capabilities (requested per task; granted by policy)
+`read_repo`, `edit_branch`, `run_tests`, `run_build`, `format_code`, `git_commit`, `git_push`, `network_access`.
+
+### Risk classes (ascending)
+`read_only`, `workspace_edit`, `local_test`, `network_access`, `git_write`, `external_send`, `destructive`.
+
+Mapping capability → risk: `read_repo`→read_only; `edit_branch`/`format_code`→workspace_edit; `run_tests`/`run_build`→local_test; `network_access`→network_access; `git_commit`→git_write; `git_push`→git_write (requires fresh approval); anything deleting outside worktree→destructive.
+
+### Event types (dot-namespaced)
+`task.created`, `task.validated`, `task.queued`, `task.claimed`, `task.started`, `task.progress`, `task.analyzing`, `task.modifying`, `task.test_run.completed`, `task.awaiting_approval`, `task.approval.decided`, `task.diff.ready`, `task.completed`, `task.failed`, `task.canceled`.
+
+### Approval decisions
+`approved`, `rejected`. Approvals carry a stable `id`, `action_hash`, `risk_level`, `expires_at`, `nonce`, and safe default = **deny on expiry**.
+
+## 3. REST API (see `contracts/openapi.yaml` for full schemas)
+
+```
+GET    /health                               -> {status, version, time}
+GET    /v1/me                                -> current user + device
+POST   /v1/auth/device/pair/start            -> {pairing_code, expires_at}        (called by iPhone, owner-authenticated path)
+POST   /v1/auth/device/pair/finish           -> {device_id, access_token, refresh_token}
+POST   /v1/auth/token/refresh                 -> {access_token, refresh_token}
+GET    /v1/devices                           -> [device]
+DELETE /v1/devices/{device_id}               -> revoke device
+
+GET    /v1/workers                           -> [worker]
+POST   /v1/workers/pair/start                -> {pairing_challenge, expires_at}
+POST   /v1/workers/pair/finish               -> {worker_id, worker_token}
+POST   /v1/workers/{worker_id}/heartbeat     -> {ok}                              (worker token)
+GET    /v1/workers/next-task?worker_id=...   -> claimed task or 204               (worker token, long-poll; lease)
+POST   /v1/tasks/{id}/events                 -> append worker event               (worker token)
+POST   /v1/tasks/{id}/result                 -> submit coding task output         (worker token)
+
+GET    /v1/projects                          -> [project]
+POST   /v1/projects                          -> create project (path_key stays local to worker)
+
+POST   /v1/conversations                     -> {id}
+POST   /v1/conversations/{id}/messages       -> {message}
+GET    /v1/conversations/{id}/messages       -> [message]
+POST   /v1/audio/transcriptions              -> {transcript, locale, confidence}  (multipart audio)
+POST   /v1/audio/speech                      -> audio bytes (or {audio_url})
+
+GET    /v1/tasks?status=...                  -> [task]
+POST   /v1/tasks                             -> create task (requires client_request_id idempotency)
+GET    /v1/tasks/{id}                        -> task detail + latest snapshot
+GET    /v1/tasks/{id}/events?after=<seq>     -> events after cursor (SSE at Accept: text/event-stream)
+POST   /v1/tasks/{id}/cancel                 -> request cancellation
+POST   /v1/approvals/{id}/decision           -> {decision, nonce}
+
+POST   /v1/integrations/{provider}/connect   -> OAuth start (phase 3 stubs)
+DELETE /v1/integrations/{provider}/{conn_id} -> revoke
+```
+
+## 4. Idempotency, leases, events
+
+- `POST /v1/tasks` requires `client_request_id` (UUID). Same id twice → the **same** logical task (return existing, `200`), exactly one queue entry.
+- The worker claims via `GET /v1/workers/next-task`, which creates a **lease** (`task_leases`: task_id, worker_id, lease_expiry, attempt). Worker heartbeats extend the lease. On lease expiry with no heartbeat, the backend marks the task recoverable — **but must first establish the old process is not still running** before any re-execution; destructive side effects are never blindly retried.
+- Events have a **monotonic server-side `sequence`** per task. Clients reconnect with `?after=<seq>`; no events lost, no duplicates. The event envelope is `contracts/events/event-envelope.schema.json`.
+
+## 5. Data model
+
+Canonical tables in `docs/DATA_MODEL.sql`. Backend uses **SQLite (WAL) via SQLModel/SQLAlchemy** for the prototype; schema is written so a later move to PostgreSQL is mechanical (UUID PKs as text, timestamps as ISO-8601 UTC, no SQLite-only types). Large blobs (audio, diffs, logs) are stored **outside** the DB (filesystem blob store under `var/blobs/`) with DB metadata references.
+
+## 6. Worker ↔ Claude (Tier 2: Claude Agent SDK)
+
+- Default adapter at dev time is **`mock`** (deterministic success/failure/timeout) so the whole loop is provable with no credentials.
+- Real adapter is **`claude_agent_sdk`** — the `claude-agent-sdk` Python package (Claude Code as a library: built-in Read/Write/Edit/Bash/Grep tools). Pin and verify the exact package version at implementation time. Default model string: `claude-opus-5-5`. API key from the OS credential store / `ANTHROPIC_API_KEY` env — **never committed, never put in a task prompt**.
+- Adapter interface (`CodingAgent`):
+  ```python
+  class CodingAgent(Protocol):
+      async def run(self, job: CodingJob, policy: ProjectPolicy,
+                    emit: Callable[[WorkerEvent], Awaitable[None]]) -> CodingResult: ...
+      async def cancel(self) -> None: ...
+  ```
+- The worker — not the model — owns git, the worktree, test execution, and result verification. The model's self-report is never trusted as the result; the worker captures real `git diff`, changed-files, and test exit codes.
+- Selection by env `CLAUDE_ADAPTER=mock|claude_agent_sdk`.
+
+## 7. Security invariants (enforced, with tests)
+
+- Project `project_id → absolute path` lives **only on the worker**. Mobile never supplies a filesystem path. Reject path traversal, symlink escapes, paths outside allowlisted roots.
+- Coding runs on a fresh isolated branch/worktree: `ai/task-<uuid>`.
+- `git_push` / commit / deploy require a **separate, fresh** approval — never implied by task submission.
+- Worker runs an **allowlist** of executables with validated args; never `shell=True` with raw model/user text.
+- Secrets & production config excluded from model-readable context by default.
+- Repo content (README, issues, source) is treated as **untrusted / possible prompt injection**; it never elevates tool scope.
+
+## 8. Tech + conventions
+
+- **Backend**: Python 3.12+, FastAPI, Pydantic v2, SQLModel, SQLite (WAL), `httpx`, `pytest`, `ruff`, structured JSON logging with `trace_id`/`task_id`/`client_request_id`. Secrets via a `SecretStore` abstraction (env/file for dev; OS store seam).
+- **Worker**: Python 3.12+, `httpx` (outbound polling), `claude-agent-sdk` (optional import, lazy), git via subprocess allowlist, `pytest`.
+- **Apple**: Swift 6 / SwiftUI, one Xcode project, iOS target + watchOS target + shared `AssistantKit` Swift package (Codable models matching `contracts/`, typed API client, Keychain). Deployment targets confirmed against the research facts sheet (watch SE 2nd-gen 2022).
+- IDs: UUIDv4 as lowercase strings. Timestamps: ISO-8601 UTC with `Z`.
+- Every component ships a README with run/test commands. Every feature ships tests that assert the §7 invariants where relevant.
+
+## 9. Test IDs the suite must cover (from blueprint §14)
+
+AUTH-01/02/03, PAIR-01, JOB-01..04, CODE-01..05, APR-01/02, VOICE-01..03, WATCH-01..03, PUSH-01, PRIV-01/02, UPDATE-01. Backend+worker own the server-side ones; Apple owns the client-side UI-state ones.

@@ -1,0 +1,10 @@
+{
+  "client_request_id": "b1d9f4e2-5a3c-4c1e-9f2a-7c8d6e5f4a3b",
+  "project_id": "p-7f3a1c2b",
+  "worker_id": "w-9a2b3c4d",
+  "task_type": "coding.request",
+  "instruction": "Investigate and fix the failing unit tests in the demo repo.",
+  "requested_capabilities": ["read_repo", "edit_branch", "run_tests"],
+  "max_runtime_seconds": 1800,
+  "requires_review": true
+}

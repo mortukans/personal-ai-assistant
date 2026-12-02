@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://personal-ai-assistant/contracts/schemas/coding-result.schema.json",
+  "title": "CodingResult",
+  "description": "Machine-verified result the worker submits. The model self-report is NOT the result; these fields are captured by the worker from real git/test output.",
+  "type": "object",
+  "required": ["task_id", "status"],
+  "additionalProperties": false,
+  "properties": {
+    "task_id": { "type": "string" },
+    "status": { "type": "string", "enum": ["completed", "failed", "canceled"] },
+    "project_id": { "type": "string" },
+    "branch": { "type": "string", "examples": ["ai/task-1b2c3d"] },
+    "summary": { "type": "string" },
+    "files_changed": { "type": "array", "items": { "type": "string" } },
+    "test_results": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["command_id", "exit_code"],
+        "properties": {
+          "command_id": { "type": "string" },
+          "passed": { "type": "integer" },
+          "failed": { "type": "integer" },
+          "exit_code": { "type": "integer" }
+        }
+      }
+    },
+    "review_required": { "type": "boolean" },
+    "artifacts": { "type": "array", "items": { "type": "string", "description": "blob-store refs (diff-ref, log-ref)" } },
+    "commit_created": { "type": "boolean", "default": false },
+    "pushed": { "type": "boolean", "default": false },
+    "error": { "type": ["string", "null"] }
+  }
+}

@@ -1,0 +1,259 @@
+"""Database engine, session, and SQLModel models for every canonical table.
+
+Backed by SQLite in WAL mode. The schema mirrors docs/DATA_MODEL.sql and is kept
+PostgreSQL-portable: UUID PKs as TEXT, timestamps as ISO-8601 TEXT, JSON as TEXT.
+Large blobs live outside the DB under var/blobs/ (see app.blobs.store).
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from pathlib import Path
+
+from sqlalchemy import UniqueConstraint, event
+from sqlalchemy.engine import Engine
+from sqlmodel import Field, Session, SQLModel, create_engine
+
+from .config import Settings, get_settings
+
+# ---------------------------------------------------------------------------
+# Models (one per table in docs/DATA_MODEL.sql)
+# ---------------------------------------------------------------------------
+
+
+class User(SQLModel, table=True):
+    __tablename__ = "users"
+    id: str = Field(primary_key=True)
+    identity_provider: str | None = None  # 'apple' | 'local'
+    subject: str | None = None
+    created_at: str
+
+
+class Device(SQLModel, table=True):
+    __tablename__ = "devices"
+    id: str = Field(primary_key=True)
+    user_id: str = Field(foreign_key="users.id", index=True)
+    type: str  # 'iphone' | 'watch'
+    name: str | None = None
+    public_key: str | None = None
+    last_seen_at: str | None = None
+    revoked_at: str | None = None
+
+
+class DeviceSession(SQLModel, table=True):
+    __tablename__ = "device_sessions"
+    id: str = Field(primary_key=True)
+    device_id: str = Field(foreign_key="devices.id", index=True)
+    access_token_hash: str
+    refresh_token_hash: str
+    expires_at: str
+    revoked_at: str | None = None
+
+
+class PairingCode(SQLModel, table=True):
+    __tablename__ = "pairing_codes"
+    code: str = Field(primary_key=True)
+    user_id: str = Field(foreign_key="users.id")
+    kind: str  # 'device' | 'worker'
+    expires_at: str
+    consumed_at: str | None = None
+
+
+class Worker(SQLModel, table=True):
+    __tablename__ = "workers"
+    id: str = Field(primary_key=True)
+    user_id: str = Field(foreign_key="users.id", index=True)
+    name: str | None = None
+    platform: str | None = None
+    capabilities: str | None = None  # JSON array
+    token_hash: str | None = None
+    last_heartbeat: str | None = None
+    revoked_at: str | None = None
+
+
+class Project(SQLModel, table=True):
+    __tablename__ = "projects"
+    id: str = Field(primary_key=True)
+    owner_id: str = Field(foreign_key="users.id", index=True)
+    worker_id: str = Field(foreign_key="workers.id")
+    display_name: str
+    path_key: str  # logical key; raw absolute paths never leave the worker
+    policy_id: str | None = None
+
+
+class Conversation(SQLModel, table=True):
+    __tablename__ = "conversations"
+    id: str = Field(primary_key=True)
+    user_id: str = Field(foreign_key="users.id")
+    created_at: str
+    last_message_at: str | None = None
+    retention_policy: str | None = None  # 'default' | 'ephemeral' | 'keep'
+
+
+class Message(SQLModel, table=True):
+    __tablename__ = "messages"
+    id: str = Field(primary_key=True)
+    conversation_id: str = Field(foreign_key="conversations.id", index=True)
+    role: str  # 'user' | 'assistant' | 'system'
+    content_ref: str | None = None
+    content: str | None = None
+    created_at: str
+    provider: str | None = None
+    meta: str | None = Field(default=None, sa_column_kwargs={"name": "metadata"})
+
+
+class Task(SQLModel, table=True):
+    __tablename__ = "tasks"
+    __table_args__ = (
+        UniqueConstraint("owner_id", "idempotency_key", name="ux_tasks_idem"),
+    )
+    id: str = Field(primary_key=True)
+    owner_id: str = Field(foreign_key="users.id", index=True)
+    project_id: str | None = Field(default=None, foreign_key="projects.id")
+    worker_id: str | None = Field(default=None, foreign_key="workers.id")
+    type: str  # 'coding.request' | 'assistant.query'
+    instruction: str | None = None
+    requested_capabilities: str | None = None  # JSON array
+    granted_capabilities: str | None = None  # JSON array
+    state: str
+    idempotency_key: str
+    max_runtime_seconds: int | None = None
+    requires_review: int | None = None  # 0/1
+    created_at: str
+    updated_at: str
+
+
+class TaskEvent(SQLModel, table=True):
+    __tablename__ = "task_events"
+    __table_args__ = (
+        UniqueConstraint("task_id", "seq", name="ux_task_events_seq"),
+    )
+    id: str = Field(primary_key=True)
+    task_id: str = Field(foreign_key="tasks.id", index=True)
+    seq: int
+    kind: str
+    payload_ref: str | None = None  # JSON inline or blob ref
+    created_at: str
+
+
+class TaskLease(SQLModel, table=True):
+    __tablename__ = "task_leases"
+    task_id: str = Field(primary_key=True, foreign_key="tasks.id")
+    worker_id: str = Field(foreign_key="workers.id")
+    lease_expiry: str
+    attempt: int = 1
+    heartbeat_at: str | None = None
+
+
+class Approval(SQLModel, table=True):
+    __tablename__ = "approvals"
+    id: str = Field(primary_key=True)
+    task_id: str = Field(foreign_key="tasks.id", index=True)
+    action_summary: str
+    action_hash: str
+    risk_level: str
+    expires_at: str
+    nonce: str
+    decision: str | None = None  # 'approved' | 'rejected' | None
+    decided_at: str | None = None
+    decided_by: str | None = None  # device_id
+
+
+class Artifact(SQLModel, table=True):
+    __tablename__ = "artifacts"
+    id: str = Field(primary_key=True)
+    task_id: str = Field(foreign_key="tasks.id", index=True)
+    kind: str  # 'diff' | 'log' | 'audio' | ...
+    storage_key: str
+    content_hash: str | None = None
+    created_at: str
+
+
+class Integration(SQLModel, table=True):
+    __tablename__ = "integrations"
+    id: str = Field(primary_key=True)
+    owner_id: str = Field(foreign_key="users.id")
+    provider: str
+    scope: str | None = None
+    token_ref: str | None = None  # encrypted blob ref; never plaintext
+    revoked_at: str | None = None
+
+
+class MemoryItem(SQLModel, table=True):
+    __tablename__ = "memory_items"
+    id: str = Field(primary_key=True)
+    owner_id: str = Field(foreign_key="users.id", index=True)
+    scope: str  # 'conversation' | 'working' | 'preference' | 'project'
+    content: str | None = None
+    source_ref: str | None = None
+    confidence: float | None = None
+    expires_at: str | None = None
+
+
+class AuditEvent(SQLModel, table=True):
+    __tablename__ = "audit_events"
+    id: str = Field(primary_key=True)
+    actor_id: str | None = None  # device_id / worker_id / user_id / 'system'
+    action: str
+    resource_id: str | None = None
+    outcome: str | None = None  # 'allow' | 'deny' | 'ok' | 'error'
+    recorded_at: str = Field(index=True)
+    detail: str | None = None  # JSON, redacted (never secrets)
+
+
+# ---------------------------------------------------------------------------
+# Engine / session
+# ---------------------------------------------------------------------------
+
+_engine: Engine | None = None
+
+
+@event.listens_for(Engine, "connect")
+def _set_sqlite_pragma(dbapi_connection, _record):  # noqa: ANN001
+    """Enable WAL and sane durability on every SQLite connection.
+
+    Foreign keys are DECLARED in the schema (kept for a mechanical move to
+    PostgreSQL) but NOT enforced at the SQLite runtime level. These SQLModel
+    models define no ORM relationships, so SQLAlchemy's unit-of-work does not
+    order cross-table inserts by FK dependency; runtime enforcement would reject
+    valid parent+child inserts committed together. Ownership/validity is enforced
+    in the application layer (owner-scoping, explicit existence checks).
+    """
+    cursor = dbapi_connection.cursor()
+    cursor.execute("PRAGMA journal_mode=WAL")
+    cursor.execute("PRAGMA synchronous=NORMAL")
+    # Under the threaded server + a separate worker process, concurrent writers
+    # must wait for the write lock rather than fail immediately with SQLITE_BUSY.
+    cursor.execute("PRAGMA busy_timeout=5000")
+    cursor.close()
+
+
+def make_engine(settings: Settings) -> Engine:
+    db_file: Path = settings.db_file
+    db_file.parent.mkdir(parents=True, exist_ok=True)
+    return create_engine(
+        f"sqlite:///{db_file.as_posix()}",
+        connect_args={"check_same_thread": False},
+    )
+
+
+def get_engine() -> Engine:
+    global _engine
+    if _engine is None:
+        _engine = make_engine(get_settings())
+    return _engine
+
+
+def set_engine(engine: Engine | None) -> None:
+    """Test seam: swap the process-wide engine."""
+    global _engine
+    _engine = engine
+
+
+def init_db(engine: Engine | None = None) -> None:
+    SQLModel.metadata.create_all(engine or get_engine())
+
+
+def get_session() -> Iterator[Session]:
+    with Session(get_engine()) as session:
+        yield session

@@ -1,0 +1,443 @@
+openapi: 3.1.0
+info:
+  title: Personal AI Assistant — Orchestration API
+  version: "1.0.0"
+  description: >
+    Backend orchestration API. The backend is the policy authority; clients are
+    untrusted. See BUILD_SPEC.md for the full contract. This document is the
+    source of truth for request/response shapes.
+servers:
+  - url: http://localhost:8077
+    description: Local dev
+security:
+  - bearerAuth: []
+tags:
+  - name: health
+  - name: auth
+  - name: devices
+  - name: workers
+  - name: tasks
+  - name: approvals
+  - name: conversations
+  - name: audio
+  - name: projects
+  - name: integrations
+paths:
+  /health:
+    get:
+      tags: [health]
+      security: []
+      summary: Liveness/readiness
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, version, time]
+                properties:
+                  status: { type: string, enum: [ok] }
+                  version: { type: string }
+                  time: { type: string, format: date-time }
+
+  /v1/me:
+    get:
+      tags: [auth]
+      summary: Current user + calling device
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/Me" } } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /v1/auth/device/pair/start:
+    post:
+      tags: [auth]
+      summary: Begin device pairing (owner-authenticated); returns a short-lived code
+      responses:
+        "200":
+          description: Pairing code
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [pairing_code, expires_at]
+                properties:
+                  pairing_code: { type: string }
+                  expires_at: { type: string, format: date-time }
+  /v1/auth/device/pair/finish:
+    post:
+      tags: [auth]
+      security: []
+      summary: Complete pairing; exchange code + device public key for tokens
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [pairing_code, device_type, public_key, device_name]
+              properties:
+                pairing_code: { type: string }
+                device_type: { type: string, enum: [iphone, watch] }
+                public_key: { type: string, description: base64 device public key }
+                device_name: { type: string }
+      responses:
+        "200": { description: Paired, content: { application/json: { schema: { $ref: "#/components/schemas/TokenPair" } } } }
+        "409": { $ref: "#/components/responses/Conflict" }
+  /v1/auth/token/refresh:
+    post:
+      tags: [auth]
+      security: []
+      summary: Rotate access token using a refresh token
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [refresh_token], properties: { refresh_token: { type: string } } } } }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/TokenPair" } } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /v1/devices:
+    get:
+      tags: [devices]
+      summary: List this user's devices
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { type: array, items: { $ref: "#/components/schemas/Device" } } } } }
+  /v1/devices/{device_id}:
+    delete:
+      tags: [devices]
+      summary: Revoke a device session
+      parameters: [{ name: device_id, in: path, required: true, schema: { type: string } }]
+      responses:
+        "204": { description: Revoked }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /v1/workers:
+    get:
+      tags: [workers]
+      summary: List workers
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { type: array, items: { $ref: "#/components/schemas/Worker" } } } } }
+  /v1/workers/pair/start:
+    post:
+      tags: [workers]
+      summary: Begin worker pairing (owner-authenticated)
+      responses:
+        "200":
+          description: Challenge
+          content:
+            application/json:
+              schema: { type: object, required: [pairing_challenge, expires_at], properties: { pairing_challenge: { type: string }, expires_at: { type: string, format: date-time } } }
+  /v1/workers/pair/finish:
+    post:
+      tags: [workers]
+      security: []
+      summary: Complete worker pairing
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [pairing_challenge, name, platform, capabilities]
+              properties:
+                pairing_challenge: { type: string }
+                name: { type: string }
+                platform: { type: string }
+                capabilities: { type: array, items: { type: string } }
+      responses:
+        "200": { description: Paired, content: { application/json: { schema: { type: object, required: [worker_id, worker_token], properties: { worker_id: { type: string }, worker_token: { type: string } } } } } }
+  /v1/workers/{worker_id}/heartbeat:
+    post:
+      tags: [workers]
+      summary: Worker heartbeat (worker token)
+      parameters: [{ name: worker_id, in: path, required: true, schema: { type: string } }]
+      responses: { "200": { description: OK, content: { application/json: { schema: { type: object, properties: { ok: { type: boolean } } } } } } }
+  /v1/workers/next-task:
+    get:
+      tags: [workers]
+      summary: Long-poll claim of the next queued task for this worker (creates a lease)
+      parameters: [{ name: worker_id, in: query, required: true, schema: { type: string } }]
+      responses:
+        "200": { description: Claimed task, content: { application/json: { schema: { $ref: "#/components/schemas/ClaimedTask" } } } }
+        "204": { description: No task available }
+
+  /v1/tasks:
+    get:
+      tags: [tasks]
+      summary: List tasks
+      parameters: [{ name: status, in: query, required: false, schema: { $ref: "#/components/schemas/TaskState" } }]
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { type: array, items: { $ref: "#/components/schemas/Task" } } } } }
+    post:
+      tags: [tasks]
+      summary: Create a task (idempotent via client_request_id)
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/TaskCreate" } } }
+      responses:
+        "201": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/Task" } } } }
+        "200": { description: Idempotent replay of an existing task, content: { application/json: { schema: { $ref: "#/components/schemas/Task" } } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "422": { $ref: "#/components/responses/Validation" }
+  /v1/tasks/{id}:
+    get:
+      tags: [tasks]
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/TaskDetail" } } } }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /v1/tasks/{id}/events:
+    get:
+      tags: [tasks]
+      summary: Events after a cursor (JSON array, or SSE with Accept text/event-stream)
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - { name: after, in: query, required: false, schema: { type: integer, default: 0 } }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { type: array, items: { $ref: "#/components/schemas/Event" } } }, text/event-stream: {} } }
+    post:
+      tags: [tasks]
+      summary: Append a worker-produced event (worker token)
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/EventCreate" } } } }
+      responses: { "201": { description: Appended, content: { application/json: { schema: { $ref: "#/components/schemas/Event" } } } } }
+  /v1/tasks/{id}/result:
+    post:
+      tags: [tasks]
+      summary: Submit coding task output (worker token)
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/CodingResult" } } } }
+      responses: { "200": { description: Recorded, content: { application/json: { schema: { $ref: "#/components/schemas/TaskDetail" } } } } }
+  /v1/tasks/{id}/cancel:
+    post:
+      tags: [tasks]
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses: { "202": { description: Cancellation requested } }
+
+  /v1/approvals/{id}/decision:
+    post:
+      tags: [approvals]
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [decision, nonce], properties: { decision: { type: string, enum: [approved, rejected] }, nonce: { type: string } } } } } }
+      responses:
+        "200": { description: Recorded, content: { application/json: { schema: { $ref: "#/components/schemas/Approval" } } } }
+        "409": { description: Stale/expired/replayed approval, $ref: "#/components/responses/Conflict" }
+
+  /v1/conversations:
+    post:
+      tags: [conversations]
+      responses: { "201": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/Conversation" } } } } }
+  /v1/conversations/{id}/messages:
+    get:
+      tags: [conversations]
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses: { "200": { description: OK, content: { application/json: { schema: { type: array, items: { $ref: "#/components/schemas/Message" } } } } } }
+    post:
+      tags: [conversations]
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [content], properties: { content: { type: string } } } } } }
+      responses: { "201": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/Message" } } } } }
+
+  /v1/audio/transcriptions:
+    post:
+      tags: [audio]
+      summary: Transcribe a short audio clip
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema: { type: object, required: [audio], properties: { audio: { type: string, format: binary }, locale: { type: string } } }
+      responses: { "200": { description: Transcript, content: { application/json: { schema: { type: object, required: [transcript], properties: { transcript: { type: string }, locale: { type: string }, confidence: { type: number } } } } } } }
+  /v1/audio/speech:
+    post:
+      tags: [audio]
+      summary: Synthesize speech from text
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [text], properties: { text: { type: string }, voice: { type: string } } } } } }
+      responses: { "200": { description: Audio bytes, content: { audio/mpeg: { schema: { type: string, format: binary } } } } }
+
+  /v1/projects:
+    get:
+      tags: [projects]
+      responses: { "200": { description: OK, content: { application/json: { schema: { type: array, items: { $ref: "#/components/schemas/Project" } } } } } }
+    post:
+      tags: [projects]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [display_name, worker_id, path_key], properties: { display_name: { type: string }, worker_id: { type: string }, path_key: { type: string, description: "logical key the worker maps to a local absolute path" } } } } } }
+      responses: { "201": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/Project" } } } } }
+
+  /v1/integrations/{provider}/connect:
+    post:
+      tags: [integrations]
+      parameters: [{ name: provider, in: path, required: true, schema: { type: string } }]
+      responses: { "200": { description: OAuth start (phase 3 stub), content: { application/json: { schema: { type: object, properties: { authorize_url: { type: string }, state: { type: string } } } } } }
+  /v1/integrations/{provider}/{connection_id}:
+    delete:
+      tags: [integrations]
+      parameters:
+        - { name: provider, in: path, required: true, schema: { type: string } }
+        - { name: connection_id, in: path, required: true, schema: { type: string } }
+      responses: { "204": { description: Revoked } }
+
+components:
+  securitySchemes:
+    bearerAuth: { type: http, scheme: bearer }
+  responses:
+    Unauthorized: { description: Missing/invalid token, content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+    Forbidden: { description: Not owner, content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+    NotFound: { description: Not found, content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+    Conflict: { description: Conflict, content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+    Validation: { description: Validation error, content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties: { code: { type: string }, message: { type: string }, request_id: { type: string } }
+    TaskState:
+      type: string
+      enum: [created, validated, queued, claimed, running, awaiting_approval, completed, failed, canceled, expired]
+    Capability:
+      type: string
+      enum: [read_repo, edit_branch, run_tests, run_build, format_code, git_commit, git_push, network_access]
+    RiskClass:
+      type: string
+      enum: [read_only, workspace_edit, local_test, network_access, git_write, external_send, destructive]
+    Me:
+      type: object
+      properties:
+        user: { type: object, properties: { id: { type: string }, created_at: { type: string, format: date-time } } }
+        device: { $ref: "#/components/schemas/Device" }
+    TokenPair:
+      type: object
+      required: [device_id, access_token, refresh_token]
+      properties:
+        device_id: { type: string }
+        access_token: { type: string }
+        refresh_token: { type: string }
+        expires_in: { type: integer }
+    Device:
+      type: object
+      properties:
+        id: { type: string }
+        type: { type: string, enum: [iphone, watch] }
+        name: { type: string }
+        last_seen_at: { type: string, format: date-time }
+        revoked_at: { type: string, format: date-time, nullable: true }
+    Worker:
+      type: object
+      properties:
+        id: { type: string }
+        name: { type: string }
+        platform: { type: string }
+        capabilities: { type: array, items: { type: string } }
+        last_heartbeat: { type: string, format: date-time, nullable: true }
+        online: { type: boolean }
+        revoked_at: { type: string, format: date-time, nullable: true }
+    Project:
+      type: object
+      properties:
+        id: { type: string }
+        display_name: { type: string }
+        worker_id: { type: string }
+        path_key: { type: string }
+    TaskCreate:
+      type: object
+      required: [client_request_id, task_type]
+      properties:
+        client_request_id: { type: string, format: uuid }
+        project_id: { type: string, nullable: true }
+        worker_id: { type: string, nullable: true }
+        task_type: { type: string, enum: [coding.request, assistant.query] }
+        instruction: { type: string }
+        requested_capabilities: { type: array, items: { $ref: "#/components/schemas/Capability" } }
+        max_runtime_seconds: { type: integer, default: 1800 }
+        requires_review: { type: boolean, default: true }
+    Task:
+      type: object
+      properties:
+        id: { type: string }
+        task_type: { type: string }
+        state: { $ref: "#/components/schemas/TaskState" }
+        project_id: { type: string, nullable: true }
+        worker_id: { type: string, nullable: true }
+        instruction: { type: string }
+        requested_capabilities: { type: array, items: { $ref: "#/components/schemas/Capability" } }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    TaskDetail:
+      allOf:
+        - $ref: "#/components/schemas/Task"
+        - type: object
+          properties:
+            latest_sequence: { type: integer }
+            result: { $ref: "#/components/schemas/CodingResult" }
+            pending_approval: { $ref: "#/components/schemas/Approval" }
+            branch: { type: string, nullable: true }
+    ClaimedTask:
+      allOf:
+        - $ref: "#/components/schemas/Task"
+        - type: object
+          properties:
+            lease_expiry: { type: string, format: date-time }
+            attempt: { type: integer }
+            granted_capabilities: { type: array, items: { $ref: "#/components/schemas/Capability" } }
+            path_key: { type: string, nullable: true }
+    Event:
+      type: object
+      required: [event_id, task_id, sequence, type, occurred_at]
+      properties:
+        event_id: { type: string }
+        task_id: { type: string }
+        sequence: { type: integer }
+        type: { type: string }
+        occurred_at: { type: string, format: date-time }
+        payload: { type: object, additionalProperties: true }
+        visibility: { type: string, enum: [owner], default: owner }
+    EventCreate:
+      type: object
+      required: [type]
+      properties:
+        type: { type: string }
+        payload: { type: object, additionalProperties: true }
+    CodingResult:
+      type: object
+      properties:
+        task_id: { type: string }
+        status: { type: string, enum: [completed, failed, canceled] }
+        project_id: { type: string }
+        branch: { type: string }
+        summary: { type: string }
+        files_changed: { type: array, items: { type: string } }
+        test_results: { type: array, items: { type: object, properties: { command_id: { type: string }, passed: { type: integer }, failed: { type: integer }, exit_code: { type: integer } } } }
+        review_required: { type: boolean }
+        artifacts: { type: array, items: { type: string } }
+        commit_created: { type: boolean }
+        pushed: { type: boolean }
+        error: { type: string, nullable: true }
+    Approval:
+      type: object
+      properties:
+        id: { type: string }
+        task_id: { type: string }
+        action_summary: { type: string }
+        action_hash: { type: string }
+        risk_level: { $ref: "#/components/schemas/RiskClass" }
+        expires_at: { type: string, format: date-time }
+        nonce: { type: string }
+        decision: { type: string, enum: [approved, rejected], nullable: true }
+        decided_at: { type: string, format: date-time, nullable: true }
+    Conversation:
+      type: object
+      properties: { id: { type: string }, created_at: { type: string, format: date-time } }
+    Message:
+      type: object
+      properties:
+        id: { type: string }
+        conversation_id: { type: string }
+        role: { type: string, enum: [user, assistant, system] }
+        content: { type: string }
+        created_at: { type: string, format: date-time }
+        provider: { type: string, nullable: true }

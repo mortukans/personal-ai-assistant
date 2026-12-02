@@ -1,0 +1,57 @@
+# STATUS — what is real, what is verified, what is stubbed
+
+_Last updated: 2026-12-02. This file is deliberately honest: it distinguishes code that runs and was tested on this machine from source that still needs a Mac/device, and from scaffolds that need credentials or further work._
+
+## Verified on this machine (Windows, offline, no API keys)
+
+| Component | How verified | Result |
+|---|---|---|
+| Backend unit + security suite | `pytest` in `services/backend` | **24 passed**, ruff clean |
+| Worker unit + sandbox suite | `pytest` in `services/pc-worker` | **38 passed, 1 skipped**, ruff clean |
+| **End-to-end backend ↔ worker** | `python scripts/e2e_demo.py` | **14/14 checks** |
+
+The end-to-end run stands up the real FastAPI backend and the real PC worker as live
+processes and drives the full loop against a disposable git repo:
+
+- `created → validated → queued → claimed → running → analyzing → modifying → test_run.completed → diff.ready → completed`
+- The worker edits an **isolated `ai/task-<uuid>` git branch** (via `git worktree`), runs the project's **real** test command, and submits a **machine-verified** `CodingResult` (real changed-files list, real test exit code) — the model's self-report is never trusted as evidence.
+- **Idempotency** (JOB-01): same `client_request_id` → one task.
+- **Truthful failure** (CODE-04 path): a failing job ends `failed`, not a fake success.
+- **Cancellation** (JOB-03): an external cancel drives the task to `canceled` and the worker stops.
+
+Re-run any time: `python scripts/e2e_demo.py` (exit 0 = all pass).
+
+### Integration bugs found and fixed during this pass
+These were real defects surfaced by running the pieces together (not caught by per-component unit tests):
+
+1. **Blob store exceeded Windows `MAX_PATH` (260 chars).** The deeply-nested workspace path + a 64-char content-hash filename pushed result-blob writes over the limit → every `POST /result` 500'd → `result: null` on completed tasks. Fixed `app/blobs/store.py` to use Windows extended-length paths (`\\?\`). Portable anywhere deep.
+2. **Worker couldn't read its own task state.** `GET /v1/tasks/{id}` accepted only device auth, so the worker's cancel-detection poll (worker token) got 401 every time and could never see an external cancel. Added a device-OR-worker principal (`app/security.py`), scoping a worker to its own assigned task.
+3. **No SQLite `busy_timeout`.** Under the threaded server + separate worker process, concurrent writers could hit `SQLITE_BUSY`. Added `PRAGMA busy_timeout=5000`.
+
+## Source-only — must be built on a Mac (cannot compile on Windows)
+
+`apps/apple/` — complete Swift 6 / SwiftUI source: `AssistantKit` shared package, the iOS 6-section app, and the **independent** watchOS app. Host-runnable `swift test` covers client-side logic (AUTH-02 refresh, APR deny-on-expiry, VOICE-01 fallback, WATCH-02 no-false-submission, Codable round-trips vs the contract fixtures). See `apps/apple/README.md` for Xcode assembly. **Not compiled or run here.** Hardware-only checks (on-wrist mic/haptics/battery, complication render, live APNs/SSE, real pairing keypair) are noted in that README and require a physical Watch SE 2. Reminder: that device's ceiling is **watchOS 26** (watchOS 27 drops it) → targets watchOS 10 / iOS 17.
+
+## Scaffolds / stubs (clearly marked in code; mock path is the default and complete)
+
+- **Claude Agent SDK (Tier 2) worker adapter** — `services/pc-worker/worker/adapters/claude_agent_sdk.py`. Real Tier-2 path using the `claude-agent-sdk` package, model `claude-opus-5-5`. The exact SDK entry points are marked `# UNVERIFIED:` and must be pinned/verified against the installed package version. Needs `ANTHROPIC_API_KEY` in the OS credential store; never committed, never placed in a prompt/log. **Default adapter is `mock`** and is fully functional.
+- **Backend provider adapters** — `app/providers/`: `AnthropicChatModel` (Messages API, `claude-opus-5-5`), `OpenAISTT` (`gpt-transcribe`), `ElevenLabsTTS`, `OpenAITTS`. Each needs its key + `*_PROVIDER` config; all default to deterministic mocks so the system runs offline.
+- **OAuth integrations** (`/v1/integrations/*`) — phase-3 stubs: placeholder authorize URL/state; need real client registration, callback handling, and encrypted token storage.
+- **Realtime voice** — not implemented; push-to-talk STT→LLM→TTS is the MVP path. Realtime is a documented phase-2 upgrade (see `contracts/RESEARCH_FACTS.md`).
+
+## Known contract gaps (flagged by the infra pass; not yet added)
+- No `DELETE /v1/workers/{id}` (worker revoke) endpoint — runbook has a manual workaround.
+- No global kill-switch endpoint — the worker has a local kill-switch file; a server-side one is TODO.
+
+## How to run everything
+
+```powershell
+# Backend
+cd services/backend; python -m venv .venv; .\.venv\Scripts\Activate.ps1
+pip install -e ".[dev]"; uvicorn app.main:app --port 8077
+# Worker (new terminal) — mock adapter, no keys needed
+cd services/pc-worker; python -m venv .venv; .\.venv\Scripts\Activate.ps1
+pip install -e ".[dev]"; python -m worker.main
+# Full automated proof (starts both itself, tears down):
+python scripts/e2e_demo.py
+```
