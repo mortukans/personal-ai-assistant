@@ -20,21 +20,23 @@ Adapted from the uzmini-cenu / memory-swipe / virtuve pipeline; the only structu
 ## One-time setup (only you can do these)
 
 ### 1. GitHub secrets
-Identifiers `ASC_KEY_ID` and `ASC_ISSUER_ID` are set for you. You set the rest (never printed,
-never committed — they read straight from your `.secrets`):
+Identifiers `ASC_KEY_ID` and `ASC_ISSUER_ID` are set for you. You set the rest (PowerShell;
+values are never printed or committed — they read straight from your `.secrets` / `.env.local`):
 
 ```powershell
 # the ASC API private key (contents of the .p8)
-gh secret set ASC_KEY_P8 --repo <owner>/personal-ai-assistant `
-  < "D:\VM Linux 2\PROJECTS\uzmini-cenu\.secrets\AuthKey_VT9T8N85PX.p8"
+Get-Content "D:\VM Linux 2\PROJECTS\uzmini-cenu\.secrets\AuthKey_VT9T8N85PX.p8" -Raw |
+  gh secret set ASC_KEY_P8 --repo mortukans/personal-ai-assistant
 
 # the distribution cert, base64 (no newlines)
-[Convert]::ToBase64String([IO.File]::ReadAllBytes("D:\VM Linux 2\PROJECTS\uzmini-cenu\.secrets\dist.p12")) `
-  | gh secret set DIST_CERT_P12 --repo <owner>/personal-ai-assistant
+[Convert]::ToBase64String([IO.File]::ReadAllBytes("D:\VM Linux 2\PROJECTS\uzmini-cenu\.secrets\dist.p12")) |
+  gh secret set DIST_CERT_P12 --repo mortukans/personal-ai-assistant
 
-# the cert password (from PROJECTS\uzmini-cenu\.env.local) and your 10-char team id
-gh secret set DIST_CERT_PASSWORD --repo <owner>/personal-ai-assistant
-gh secret set APPLE_TEAM_ID      --repo <owner>/personal-ai-assistant
+# the cert password (paste the DIST_CERT_PASSWORD value from .env.local at the prompt)
+gh secret set DIST_CERT_PASSWORD --repo mortukans/personal-ai-assistant
+
+# your 10-char Apple Developer Team ID
+gh secret set APPLE_TEAM_ID --body "YOURTEAMID" --repo mortukans/personal-ai-assistant
 ```
 
 ### 2. App Store Connect app record
