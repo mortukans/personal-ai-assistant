@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  XCODE: Reference Info.plist keys for the **Watch App** target. The microphone key MUST be on the
+  WATCH app target (independent app records on the watch) — not only on the phone.
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!-- REQUIRED on the watch target or recording is silent/denied (RESEARCH_FACTS). -->
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Used to capture your spoken requests on your watch.</string>
+
+    <!-- Makes the watch app independent of the iPhone app. Prefer the Xcode toggle
+         (Watch App target → General → "Supports Running Without iOS App Installation").
+         This key is the historical hand-edit equivalent. -->
+    <key>WKRunsIndependentlyOfCompanionApp</key>
+    <true/>
+    <key>WKWatchOnly</key>
+    <false/>
+
+    <!-- Configurable backend base URL (overridable in the watch's settings). -->
+    <key>ASSISTANT_BACKEND_URL</key>
+    <string>http://localhost:8077</string>
+
+    <!-- Allow the localhost dev backend over HTTP; remove for production (HTTPS only). -->
+    <key>NSAppTransportSecurity</key>
+    <dict>
+        <key>NSAllowsLocalNetworking</key>
+        <true/>
+    </dict>
+
+    <!-- Background modes available to the watch app (remote notifications for silent-push refetch). -->
+    <key>WKBackgroundModes</key>
+    <array>
+        <string>remote-notification</string>
+    </array>
+</dict>
+</plist>

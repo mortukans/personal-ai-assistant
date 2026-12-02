@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  XCODE: Reference values for the iOS App target's Info.plist. In a modern Xcode project most keys
+  live in the target's "Info" tab / build settings rather than a standalone file; copy the keys you
+  need. Do NOT commit real team IDs or secrets.
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!-- Microphone usage (iOS voice capture). Required or the app crashes on first record. -->
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Used to capture your spoken requests for the assistant.</string>
+
+    <!-- Speech recognition is server-side (STT provider); on-device Speech framework is NOT used,
+         so NSSpeechRecognitionUsageDescription is intentionally omitted. -->
+
+    <!-- Configurable backend base URL (overridable in Settings; this is the build default). -->
+    <key>ASSISTANT_BACKEND_URL</key>
+    <string>http://localhost:8077</string>
+
+    <!-- Background modes: remote notifications (silent push → refetch) and background fetch. -->
+    <key>UIBackgroundModes</key>
+    <array>
+        <string>remote-notification</string>
+        <string>fetch</string>
+    </array>
+
+    <!-- App Transport Security: allow the localhost dev backend over HTTP.
+         XCODE: remove this exception for production (HTTPS only). -->
+    <key>NSAppTransportSecurity</key>
+    <dict>
+        <key>NSAllowsLocalNetworking</key>
+        <true/>
+    </dict>
+</dict>
+</plist>

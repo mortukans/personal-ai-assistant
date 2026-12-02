@@ -1,0 +1,134 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    name: backend (ruff + pytest)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: services/backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: services/backend/pyproject.toml
+      - name: Install
+        run: python -m pip install -e ".[dev]"
+      - name: Lint
+        run: ruff check .
+      - name: Test
+        run: pytest -q
+
+  worker:
+    name: worker (ruff + pytest)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: services/pc-worker
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: services/pc-worker/pyproject.toml
+      - name: Install
+        run: python -m pip install -e ".[dev]"
+      - name: Lint
+        run: ruff check .
+      - name: Test
+        run: pytest -q
+
+  contracts-lint:
+    name: contracts (parse OpenAPI + JSON)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install validators
+        run: python -m pip install pyyaml jsonschema openapi-spec-validator
+      - name: Validate contracts
+        run: |
+          python - <<'PY'
+          import glob, json, sys, yaml
+
+          failed = False
+
+          # 1. OpenAPI must parse as YAML.
+          with open("contracts/openapi.yaml", encoding="utf-8") as f:
+              spec = yaml.safe_load(f)
+          assert isinstance(spec, dict) and "paths" in spec, "openapi.yaml: no paths"
+          print(f"openapi.yaml: {len(spec['paths'])} paths")
+
+          # 2. Optional deeper check: full OpenAPI validation (reported, see note).
+          try:
+              from openapi_spec_validator import validate
+              validate(spec)
+              print("openapi.yaml: passes openapi-spec-validator")
+          except Exception as exc:  # fail loudly: contract errors should block merge
+              print(f"openapi.yaml: INVALID: {exc}")
+              failed = True
+
+          # 3. Every JSON file under contracts/ must parse; *.schema.json must be valid schemas.
+          from jsonschema import Draft202012Validator
+          for path in sorted(glob.glob("contracts/**/*.json", recursive=True)):
+              with open(path, encoding="utf-8") as f:
+                  doc = json.load(f)
+              if path.endswith(".schema.json"):
+                  Draft202012Validator.check_schema(doc)
+              print(f"ok  {path}")
+
+          sys.exit(1 if failed else 0)
+          PY
+
+  # Required-status aggregator: point branch protection at this single check.
+  ci-ok:
+    name: ci-ok
+    if: always()
+    needs: [backend, worker, contracts-lint]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fail if any required job failed or was cancelled
+        run: |
+          if [ "${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}" = "true" ]; then
+            echo "A required job failed"; exit 1
+          fi
+
+  # ---------------------------------------------------------------------------
+  # Apple build is intentionally NOT part of Linux CI. Stub for a macOS runner.
+  # Enable once apps/apple/ has a committed Xcode project and signing is settled.
+  # Never put certificates, provisioning profiles or API keys in this file;
+  # use GitHub encrypted secrets or Xcode Cloud instead.
+  # ---------------------------------------------------------------------------
+  # apple:
+  #   name: apple (xcodebuild test)
+  #   runs-on: macos-latest
+  #   steps:
+  #     - uses: actions/checkout@v4
+  #     - name: Test AssistantKit package
+  #       run: swift test --package-path apps/apple/AssistantKit
+  #     - name: Test iOS app
+  #       run: |
+  #         xcodebuild test \
+  #           -project apps/apple/PersonalAssistant.xcodeproj \
+  #           -scheme PersonalAssistant \
+  #           -destination 'platform=iOS Simulator,name=iPhone 15' \
+  #           CODE_SIGNING_ALLOWED=NO
+  #     # watchOS scheme similarly, with a watchOS Simulator destination.
+  #     # Physical Watch SE 2 smoke test stays manual (docs/release-checklist.md).

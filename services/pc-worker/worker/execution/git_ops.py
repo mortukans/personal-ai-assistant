@@ -1,0 +1,110 @@
+"""Git operations via a subprocess allowlist.
+
+Every git call goes through :class:`~worker.security.allowlist.GitAllowlist`; args are
+a validated list and ``shell=True`` is never used. ``push`` is reachable only via
+:meth:`GitOps.push`, which requires an explicit ``authorized=True`` that the
+orchestrator sets only when a fresh approval was granted (BUILD_SPEC §7, CODE-03).
+"""
+
+from __future__ import annotations
+
+import subprocess
+from dataclasses import dataclass
+
+from worker.security.allowlist import GitAllowlist
+
+
+class GitError(RuntimeError):
+    def __init__(self, args: list[str], returncode: int, output: str) -> None:
+        super().__init__(f"git {' '.join(args)} failed ({returncode}): {output.strip()}")
+        self.args_run = args
+        self.returncode = returncode
+        self.output = output
+
+
+@dataclass(slots=True)
+class DiffCapture:
+    changed_files: list[str]
+    diff_text: str
+
+
+class GitOps:
+    """Thin, allowlisted wrapper around the ``git`` CLI."""
+
+    def __init__(self, allowlist: GitAllowlist | None = None, timeout: float = 120.0) -> None:
+        self.allowlist = allowlist or GitAllowlist()
+        self.timeout = timeout
+
+    # -- low-level -----------------------------------------------------------
+
+    def _run(self, args: list[str], *, authorized: bool = False) -> str:
+        validated = self.allowlist.validate(args, authorized=authorized)
+        proc = subprocess.run(
+            ["git", *validated],
+            capture_output=True,
+            text=True,
+            timeout=self.timeout,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise GitError(validated, proc.returncode, proc.stdout + proc.stderr)
+        return proc.stdout
+
+    # -- queries -------------------------------------------------------------
+
+    def rev_parse_head(self, repo: str) -> str:
+        return self._run(["-C", repo, "rev-parse", "HEAD"]).strip()
+
+    def current_branch(self, repo: str) -> str:
+        return self._run(["-C", repo, "rev-parse", "--abbrev-ref", "HEAD"]).strip()
+
+    def status_porcelain(self, repo: str) -> str:
+        return self._run(["-C", repo, "status", "--porcelain"])
+
+    def is_clean(self, repo: str) -> bool:
+        return self.status_porcelain(repo).strip() == ""
+
+    # -- worktree lifecycle --------------------------------------------------
+
+    def add_worktree(self, repo: str, worktree_path: str, branch: str, base: str = "HEAD") -> None:
+        self._run(["-C", repo, "worktree", "add", "-b", branch, worktree_path, base])
+
+    def remove_worktree(self, repo: str, worktree_path: str) -> None:
+        # ``--force`` discards the throwaway worktree; it never touches the main branch.
+        try:
+            self._run(["-C", repo, "worktree", "remove", "--force", worktree_path])
+        except GitError:
+            # Prune registration if the directory was already removed out from under us.
+            self._run(["-C", repo, "worktree", "prune"])
+
+    # -- change capture (staging only; NOT a commit) -------------------------
+
+    def stage_all(self, worktree: str) -> None:
+        self._run(["-C", worktree, "add", "-A"])
+
+    def capture_diff(self, worktree: str) -> DiffCapture:
+        """Stage everything and capture the real diff + changed file list.
+
+        Staging updates only the worktree's index; it creates no commit, so no
+        ``git_write`` effect occurs (BUILD_SPEC §7).
+        """
+        self.stage_all(worktree)
+        names = self._run(["-C", worktree, "diff", "--cached", "--name-only"])
+        changed = [line.strip() for line in names.splitlines() if line.strip()]
+        diff_text = self._run(["-C", worktree, "diff", "--cached"])
+        return DiffCapture(changed_files=changed, diff_text=diff_text)
+
+    # -- gated write operations ---------------------------------------------
+
+    def commit(self, worktree: str, message: str, *, authorized: bool) -> str:
+        if not authorized:
+            raise GitError(["commit"], 1, "commit requires a granted git_commit capability")
+        self._run(["-C", worktree, "commit", "-m", message], authorized=True)
+        return self.rev_parse_head(worktree)
+
+    def push(self, worktree: str, remote: str, branch: str, *, authorized: bool) -> None:
+        """Push — ONLY when a fresh approval authorized it.
+
+        Without ``authorized=True`` the git allowlist itself refuses ``push``.
+        """
+        self._run(["-C", worktree, "push", remote, branch], authorized=authorized)

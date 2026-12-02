@@ -1,0 +1,14 @@
+{
+  "task_id": "t-1b2c3d4e",
+  "status": "completed",
+  "project_id": "p-7f3a1c2b",
+  "branch": "ai/task-1b2c3d4e",
+  "summary": "Repaired a failing test fixture in tests/test_example.py (off-by-one in the date helper).",
+  "files_changed": ["tests/test_example.py", "app/dates.py"],
+  "test_results": [{ "command_id": "unit-tests", "passed": 12, "failed": 0, "exit_code": 0 }],
+  "review_required": true,
+  "artifacts": ["diff-ref:9c1a...", "log-ref:4b2e..."],
+  "commit_created": false,
+  "pushed": false,
+  "error": null
+}

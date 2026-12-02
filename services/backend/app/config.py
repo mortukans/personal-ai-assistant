@@ -1,0 +1,94 @@
+"""Application settings and the SecretStore seam.
+
+Secrets are never read ad-hoc from the environment by business code; they go
+through ``SecretStore`` so a real deployment can swap in an OS credential store
+without touching call sites. For dev the store reads from settings (env/.env).
+"""
+
+from __future__ import annotations
+
+from functools import lru_cache
+from pathlib import Path
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+# services/backend/
+BASE_DIR = Path(__file__).resolve().parent.parent
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=".env", env_file_encoding="utf-8", extra="ignore"
+    )
+
+    backend_port: int = 8077
+
+    db_path: str = "var/assistant.db"
+    blob_dir: str = "var/blobs"
+
+    log_format: str = "json"  # json | console
+    log_level: str = "INFO"
+
+    chat_provider: str = "mock"  # mock | anthropic
+    stt_provider: str = "mock"  # mock | openai
+    tts_provider: str = "mock"  # mock | elevenlabs | openai
+    chat_model: str = "claude-opus-5-5"
+
+    # Secrets — blank by default (offline/mock). Accessed via SecretStore.
+    anthropic_api_key: str = ""
+    openai_api_key: str = ""
+    elevenlabs_api_key: str = ""
+
+    lease_seconds: int = 60
+    access_token_ttl: int = 3600
+    refresh_token_ttl: int = 2592000
+    pairing_ttl: int = 300
+    approval_ttl: int = 300
+
+    enable_dev_routes: bool = True
+
+    def resolve(self, value: str) -> Path:
+        """Resolve a possibly-relative path under services/backend/."""
+        p = Path(value)
+        return p if p.is_absolute() else (BASE_DIR / p)
+
+    @property
+    def db_file(self) -> Path:
+        return self.resolve(self.db_path)
+
+    @property
+    def blob_path(self) -> Path:
+        return self.resolve(self.blob_dir)
+
+
+class SecretStore:
+    """Abstraction over secret retrieval.
+
+    Dev implementation pulls from ``Settings`` (env/.env). A production
+    implementation would back this with an OS keychain / vault. Secret VALUES
+    are never logged or returned in API responses.
+    """
+
+    def __init__(self, settings: Settings) -> None:
+        self._settings = settings
+
+    def get(self, name: str) -> str | None:
+        value = getattr(self._settings, name.lower(), "") or ""
+        return value or None
+
+    def require(self, name: str) -> str:
+        value = self.get(name)
+        if not value:
+            raise RuntimeError(
+                f"Secret {name!r} is not configured. Set it in the secret store / .env."
+            )
+        return value
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()
+
+
+def get_secret_store() -> SecretStore:
+    return SecretStore(get_settings())

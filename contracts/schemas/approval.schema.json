@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://personal-ai-assistant/contracts/schemas/approval.schema.json",
+  "title": "Approval",
+  "description": "A scoped, time-limited approval for a specific external effect. Safe default = deny on expiry. Approving a task does NOT approve later commands.",
+  "type": "object",
+  "required": ["id", "task_id", "action_summary", "action_hash", "risk_level", "expires_at", "nonce"],
+  "additionalProperties": false,
+  "properties": {
+    "id": { "type": "string" },
+    "task_id": { "type": "string" },
+    "action_summary": { "type": "string", "description": "Exact human-readable action, e.g. 'git push ai/task-1b2c to origin'" },
+    "action_hash": { "type": "string", "description": "Hash of the exact command/effect the UI showed. If it changes after display, the decision is rejected (APR-01)." },
+    "risk_level": { "enum": ["read_only", "workspace_edit", "local_test", "network_access", "git_write", "external_send", "destructive"] },
+    "expires_at": { "type": "string", "format": "date-time" },
+    "nonce": { "type": "string", "description": "Single-use; replay-protected (APR-02)." },
+    "decision": { "type": ["string", "null"], "enum": ["approved", "rejected", null] },
+    "decided_at": { "type": ["string", "null"], "format": "date-time" },
+    "decided_by": { "type": ["string", "null"], "description": "device_id that decided" }
+  }
+}

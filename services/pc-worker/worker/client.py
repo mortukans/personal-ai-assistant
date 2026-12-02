@@ -1,0 +1,179 @@
+"""Typed httpx client for the backend worker API.
+
+Outbound only: the worker never accepts inbound connections. Transient failures are
+retried with exponential backoff + jitter. Result submission is idempotent — the same
+``Idempotency-Key`` is reused across retries so a network timeout can never record a
+duplicate result (BUILD_SPEC §0, §4).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import random
+import uuid
+
+import httpx
+
+from worker.models import (
+    ClaimedTask,
+    CodingResult,
+    TaskDetail,
+    WorkerEvent,
+)
+
+_RETRYABLE_STATUS = {429, 500, 502, 503, 504}
+
+
+class BackendError(RuntimeError):
+    def __init__(self, status: int, body: str) -> None:
+        super().__init__(f"backend returned {status}: {body[:300]}")
+        self.status = status
+        self.body = body
+
+
+class BackendClient:
+    def __init__(
+        self,
+        base_url: str,
+        worker_token: str,
+        *,
+        poll_timeout_seconds: int = 25,
+        max_retries: int = 4,
+        client: httpx.AsyncClient | None = None,
+    ) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.poll_timeout_seconds = poll_timeout_seconds
+        self.max_retries = max_retries
+        headers = {
+            "Authorization": f"Bearer {worker_token}",
+            "User-Agent": "pc-worker/0.1",
+            "Accept": "application/json",
+        }
+        # A generous read timeout covers the long-poll; connect timeout stays short.
+        timeout = httpx.Timeout(
+            connect=10.0,
+            read=poll_timeout_seconds + 15.0,
+            write=30.0,
+            pool=10.0,
+        )
+        self._client = client or httpx.AsyncClient(
+            base_url=self.base_url, headers=headers, timeout=timeout
+        )
+        self._owns_client = client is None
+
+    async def aclose(self) -> None:
+        if self._owns_client:
+            await self._client.aclose()
+
+    async def __aenter__(self) -> BackendClient:
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        await self.aclose()
+
+    # -- retry core ----------------------------------------------------------
+
+    async def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        json: object | None = None,
+        params: dict | None = None,
+        headers: dict | None = None,
+        retry: bool = True,
+        expected: tuple[int, ...] = (200, 201, 202, 204),
+    ) -> httpx.Response:
+        attempt = 0
+        while True:
+            attempt += 1
+            try:
+                resp = await self._client.request(
+                    method, path, json=json, params=params, headers=headers
+                )
+            except (httpx.TransportError, httpx.TimeoutException) as exc:
+                if not retry or attempt > self.max_retries:
+                    raise BackendError(0, f"transport error: {exc!r}") from exc
+                await self._backoff(attempt)
+                continue
+
+            if resp.status_code in expected:
+                return resp
+            if retry and resp.status_code in _RETRYABLE_STATUS and attempt <= self.max_retries:
+                await self._backoff(attempt)
+                continue
+            raise BackendError(resp.status_code, resp.text)
+
+    async def _backoff(self, attempt: int) -> None:
+        # Exponential backoff with full jitter, capped.
+        delay = min(0.5 * (2 ** (attempt - 1)), 8.0)
+        await asyncio.sleep(random.uniform(0, delay))
+
+    # -- worker API ----------------------------------------------------------
+
+    async def heartbeat(self, worker_id: str) -> bool:
+        resp = await self._request(
+            "POST", f"/v1/workers/{worker_id}/heartbeat", expected=(200,)
+        )
+        data = resp.json() if resp.content else {}
+        return bool(data.get("ok", True))
+
+    async def next_task(self, worker_id: str) -> ClaimedTask | None:
+        """Long-poll claim. Returns a ClaimedTask (200) or None (204)."""
+        resp = await self._request(
+            "GET",
+            "/v1/workers/next-task",
+            params={"worker_id": worker_id},
+            expected=(200, 204),
+        )
+        if resp.status_code == 204 or not resp.content:
+            return None
+        return ClaimedTask.model_validate(resp.json())
+
+    async def get_task(self, task_id: str) -> TaskDetail:
+        resp = await self._request("GET", f"/v1/tasks/{task_id}", expected=(200,))
+        return TaskDetail.model_validate(resp.json())
+
+    async def post_event(self, task_id: str, event: WorkerEvent) -> dict:
+        body = {"type": event.type.value, "payload": event.payload}
+        resp = await self._request(
+            "POST", f"/v1/tasks/{task_id}/events", json=body, expected=(201,)
+        )
+        return resp.json() if resp.content else {}
+
+    async def submit_result(
+        self,
+        task_id: str,
+        result: CodingResult,
+        *,
+        idempotency_key: str | None = None,
+    ) -> TaskDetail:
+        """Submit the verified result. Idempotent across retries."""
+        key = idempotency_key or str(uuid.uuid4())
+        resp = await self._request(
+            "POST",
+            f"/v1/tasks/{task_id}/result",
+            json=result.model_dump(mode="json"),
+            headers={"Idempotency-Key": key},
+            expected=(200,),
+        )
+        return TaskDetail.model_validate(resp.json())
+
+    # -- pairing helpers (operator-initiated) --------------------------------
+
+    async def pair_finish(
+        self, pairing_challenge: str, name: str, platform: str, capabilities: list[str]
+    ) -> dict:
+        resp = await self._request(
+            "POST",
+            "/v1/workers/pair/finish",
+            json={
+                "pairing_challenge": pairing_challenge,
+                "name": name,
+                "platform": platform,
+                "capabilities": capabilities,
+            },
+            retry=False,
+            expected=(200,),
+        )
+        return resp.json()

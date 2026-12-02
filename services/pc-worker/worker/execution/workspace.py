@@ -1,0 +1,196 @@
+"""Isolated worktree lifecycle + worker-owned execution context.
+
+A :class:`Workspace` is handed to the Tier-2 adapter as ``job.workspace``. The adapter
+edits files under ``worktree_path`` and *requests* command runs via
+:meth:`Workspace.run_command`; the worker owns the git diff capture and the recorded
+test results. Nothing the adapter returns is trusted as evidence.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import re
+import shutil
+import tempfile
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from worker.config import Settings
+from worker.execution.git_ops import DiffCapture, GitOps
+from worker.execution.runner import CommandRunner, RunResult
+from worker.models import Capability, ProjectPolicy, TestResult
+from worker.security.allowlist import CommandAllowlist
+from worker.security.paths import PathPolicyError, resolve_within_roots
+from worker.security.secrets import SecretsPolicy
+
+_SECRET_ENV_HINTS = ("TOKEN", "SECRET", "PASSWORD", "API_KEY", "APIKEY", "ANTHROPIC")
+
+
+class WorkspaceError(RuntimeError):
+    pass
+
+
+def _safe_child_env() -> dict[str, str]:
+    """A process env for test/build children with worker secrets stripped out."""
+    import os
+
+    out: dict[str, str] = {}
+    for key, val in os.environ.items():
+        upper = key.upper()
+        if any(hint in upper for hint in _SECRET_ENV_HINTS):
+            continue
+        out[key] = val
+    return out
+
+
+def _branch_suffix(task_id: str) -> str:
+    suffix = re.sub(r"[^a-zA-Z0-9]+", "-", task_id).strip("-")
+    if suffix.startswith("t-"):
+        suffix = suffix[2:]
+    return suffix or "job"
+
+
+@dataclass(slots=True)
+class Workspace:
+    task_id: str
+    project_id: str
+    repo_path: str
+    worktree_path: str
+    branch: str
+    base_head: str
+    policy: ProjectPolicy
+    _git: GitOps
+    _runner: CommandRunner
+    _commands: CommandAllowlist
+    _secrets: SecretsPolicy
+    cancel_event: asyncio.Event = field(default_factory=asyncio.Event)
+    _recorded: list[TestResult] = field(default_factory=list)
+
+    # -- adapter-facing surface ---------------------------------------------
+
+    def resolve_in_worktree(self, rel_path: str) -> Path:
+        """Resolve ``rel_path`` and refuse anything that escapes the worktree."""
+        target = (Path(self.worktree_path) / rel_path).resolve()
+        try:
+            resolve_within_roots(target, (self.worktree_path,))
+        except PathPolicyError as exc:
+            raise WorkspaceError(str(exc)) from exc
+        return target
+
+    def read_for_model(self, rel_path: str) -> str:
+        """Read a repo file for the model, denying secret/production paths."""
+        target = self.resolve_in_worktree(rel_path)
+        return self._secrets.read_for_model(target)
+
+    def write_text(self, rel_path: str, content: str) -> None:
+        """Write a file inside the worktree (edit capability required)."""
+        if not self.policy.allows(Capability.EDIT_BRANCH) and not self.policy.allows(
+            Capability.FORMAT_CODE
+        ):
+            raise WorkspaceError("edit_branch capability not granted; refusing to modify files")
+        target = self.resolve_in_worktree(rel_path)
+        if self._secrets.is_excluded(target):
+            raise WorkspaceError(f"refusing to write secret/production path {rel_path!r}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+
+    async def run_command(self, command_id: str, timeout_seconds: float = 300.0) -> RunResult:
+        """Run an allowlisted command in the worktree and record it as evidence."""
+        argv = self._commands.resolve(command_id)  # raises if not allowlisted
+        result = await self._runner.run(
+            command_id,
+            argv,
+            cwd=self.worktree_path,
+            timeout_seconds=timeout_seconds,
+            env=_safe_child_env(),
+            cancel_event=self.cancel_event,
+        )
+        passed, failed = (1, 0) if result.ok else (0, 1)
+        self._recorded.append(
+            TestResult(
+                command_id=command_id,
+                passed=passed,
+                failed=failed,
+                exit_code=result.exit_code,
+            )
+        )
+        return result
+
+    # -- worker-owned evidence ----------------------------------------------
+
+    @property
+    def recorded_results(self) -> list[TestResult]:
+        return list(self._recorded)
+
+    def capture_diff(self) -> DiffCapture:
+        return self._git.capture_diff(self.worktree_path)
+
+    def request_cancel(self) -> None:
+        self.cancel_event.set()
+
+
+class WorkspaceManager:
+    """Resolves projects to local paths and builds isolated worktrees."""
+
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+        self.git = GitOps()
+
+    def resolve_repo_path(self, path_key: str | None, project_id: str | None) -> str:
+        """Map a path_key/project_id to an absolute repo path.
+
+        The map lives only on the worker. A key that is not mapped, or a path that
+        resolves outside the allowlisted roots, is rejected (BUILD_SPEC §7).
+        """
+        key = path_key or project_id
+        if not key:
+            raise WorkspaceError("no project path_key/project_id supplied")
+        mapped = self.settings.projects.get(key)
+        if mapped is None and project_id is not None:
+            mapped = self.settings.projects.get(project_id)
+        if mapped is None:
+            raise WorkspaceError(f"path_key {key!r} is not in the worker project map")
+        resolved = resolve_within_roots(mapped, self.settings.workspace_roots)
+        if not resolved.is_dir():
+            raise WorkspaceError(f"project path {resolved} does not exist")
+        return str(resolved)
+
+    def prepare(
+        self,
+        task_id: str,
+        project_id: str,
+        path_key: str | None,
+        policy: ProjectPolicy,
+    ) -> Workspace:
+        repo_path = self.resolve_repo_path(path_key, project_id)
+        base_head = self.git.rev_parse_head(repo_path)
+        branch = f"ai/task-{_branch_suffix(task_id)}"
+        worktree_path = tempfile.mkdtemp(prefix="pcw-worktree-")
+        # git worktree add refuses a pre-existing non-empty dir; remove the temp dir first.
+        shutil.rmtree(worktree_path, ignore_errors=True)
+        self.git.add_worktree(repo_path, worktree_path, branch, base=base_head)
+        return Workspace(
+            task_id=task_id,
+            project_id=project_id,
+            repo_path=repo_path,
+            worktree_path=worktree_path,
+            branch=branch,
+            base_head=base_head,
+            policy=policy,
+            _git=self.git,
+            _runner=CommandRunner(max_log_bytes=self.settings.max_log_bytes),
+            _commands=CommandAllowlist(policy.allowed_commands),
+            # Secret matching is done against the worktree (where the files actually
+            # live); it mirrors the repo tree, so .env/secrets/** still match.
+            _secrets=(
+                SecretsPolicy(root=worktree_path, globs=policy.secret_globs)
+                if policy.secret_globs
+                else SecretsPolicy(root=worktree_path)
+            ),
+        )
+
+    def cleanup(self, workspace: Workspace) -> None:
+        try:
+            self.git.remove_worktree(workspace.repo_path, workspace.worktree_path)
+        finally:
+            shutil.rmtree(workspace.worktree_path, ignore_errors=True)

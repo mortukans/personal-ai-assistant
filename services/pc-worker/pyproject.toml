@@ -1,0 +1,49 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pc-worker"
+version = "0.1.0"
+description = "Always-on PC worker for the Personal AI Assistant: outbound-only polling worker that runs Tier-2 coding jobs (mock + Claude Agent SDK) under strict git/worktree/sandbox policy."
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "Proprietary" }
+dependencies = [
+    "httpx>=0.27,<0.29",
+    "pydantic>=2.6,<3",
+]
+
+[project.optional-dependencies]
+# Real Tier-2 adapter. Optional so the worker runs offline with the mock adapter,
+# no credentials and no Claude dependency.
+claude = ["claude-agent-sdk>=0.1.0"]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.23",
+    "ruff>=0.5",
+]
+
+[project.scripts]
+pc-worker = "worker.main:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["worker*"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "W"]
+ignore = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["B011"]

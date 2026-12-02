@@ -1,0 +1,59 @@
+# Dev compose for the backend only.
+#
+#   docker compose -f infra/docker-compose.dev.yml up --build
+#
+# Notes
+# - The backend uses SQLite (WAL) today. The DB file and blob store live under
+#   the mounted ./var directory (BUILD_SPEC section 5). Postgres below is a
+#   commented FUTURE migration path, not something the app uses now.
+# - Requires services/backend/Dockerfile (owned by the backend component).
+#   If it is missing, run the backend with scripts/dev-backend instead.
+# - The PC worker is deliberately NOT a service here. It is outbound-only and
+#   runs on the user's own PC (see docs/adr/0002-worker-outbound-only.md); it
+#   connects to this backend via BACKEND_URL (e.g. http://localhost:8077).
+# - No secrets in this file. Put local values in a git-ignored .env next to it
+#   or in services/backend/.env.
+
+services:
+  backend:
+    build:
+      context: ../services/backend
+    ports:
+      - "8077:8077"
+    env_file:
+      - path: ../services/backend/.env
+        required: false
+    volumes:
+      # SQLite DB + var/blobs persist on the host.
+      - ../var:/app/var
+    # Adjust if the backend Dockerfile already defines its own CMD.
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8077"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8077/health')"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  # ---------------------------------------------------------------------------
+  # FUTURE: PostgreSQL. NOT USED TODAY -- the app runs on SQLite.
+  # The schema (docs/DATA_MODEL.sql) is written for a mechanical move:
+  # TEXT uuid PKs, ISO-8601 TEXT timestamps, JSON as TEXT. Moving also needs a
+  # DATABASE_URL switch in the backend and a data migration (see ADR 0001).
+  # ---------------------------------------------------------------------------
+  # postgres:
+  #   image: postgres:16
+  #   environment:
+  #     POSTGRES_DB: assistant
+  #     POSTGRES_USER: assistant
+  #     POSTGRES_PASSWORD_FILE: /run/secrets/pg_password   # never inline a password
+  #   volumes:
+  #     - pgdata:/var/lib/postgresql/data
+  #   secrets:
+  #     - pg_password
+  #   # Do not publish 5432 to the host/internet; the backend reaches it on the compose network.
+  #
+  # volumes:
+  #   pgdata:
+  # secrets:
+  #   pg_password:
+  #     file: ./secrets/pg_password.txt   # git-ignored
