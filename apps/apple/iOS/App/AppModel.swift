@@ -33,7 +33,7 @@ final class AppModel: ObservableObject {
         let resolved = AppConfig.resolve()
         self.config = resolved
         // XCODE: pick a stable keychain service string that matches your bundle id.
-        let store = KeychainTokenStore(service: "com.example.assistant.ios.tokens", account: "device-session")
+        let store = KeychainTokenStore(service: "lv.assistant.ios.tokens", account: "device-session")
         let session = AssistantSession(config: resolved, tokenStore: store)
         self.session = session
         self.taskStore = TaskStore(client: session.api)

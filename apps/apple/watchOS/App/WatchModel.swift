@@ -22,7 +22,7 @@ final class WatchModel: ObservableObject {
 
     init() {
         // The watch stores its OWN device-session tokens (independent app signs in on the watch).
-        let store = KeychainTokenStore(service: "com.example.assistant.watch.tokens", account: "watch-session")
+        let store = KeychainTokenStore(service: "lv.assistant.watch.tokens", account: "watch-session")
         self.session = AssistantSession(tokenStore: store)
         connectivity.onSnapshot = { [weak self] snap in
             Task { @MainActor in self?.snapshot = snap }
