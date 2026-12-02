@@ -18,10 +18,15 @@ KEYCHAIN  = File.expand_path("~/Library/Keychains/fastlane_tmp_keychain-db")
 platform :ios do
   desc "Build a signed App Store IPA (iOS + watch) and upload to TestFlight"
   lane :beta do
+    # Accept the .p8 as base64 (robust: a raw PEM piped through PowerShell can pick up
+    # CRLF/BOM/encoding changes that make OpenSSL reject the EC key as "invalid curve name").
+    # Falls back to a raw PEM if the secret already contains one.
+    p8 = ENV.fetch("ASC_KEY_P8")
+    p8 = Base64.decode64(p8) unless p8.include?("PRIVATE KEY")
     api_key = app_store_connect_api_key(
       key_id: ENV.fetch("ASC_KEY_ID"),
       issuer_id: ENV.fetch("ASC_ISSUER_ID"),
-      key_content: ENV.fetch("ASC_KEY_P8"),
+      key_content: p8,
       is_key_content_base64: false,
       in_house: false,
     )

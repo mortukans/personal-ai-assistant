@@ -24,8 +24,9 @@ Identifiers `ASC_KEY_ID` and `ASC_ISSUER_ID` are set for you. You set the rest (
 values are never printed or committed — they read straight from your `.secrets` / `.env.local`):
 
 ```powershell
-# the ASC API private key (contents of the .p8)
-Get-Content "D:\VM Linux 2\PROJECTS\uzmini-cenu\.secrets\AuthKey_VT9T8N85PX.p8" -Raw |
+# the ASC API private key, base64 (NOT raw PEM — a PowerShell pipe mangles PEM line
+# endings/encoding and OpenSSL then rejects the key as "invalid curve name")
+[Convert]::ToBase64String([IO.File]::ReadAllBytes("D:\VM Linux 2\PROJECTS\uzmini-cenu\.secrets\AuthKey_VT9T8N85PX.p8")) |
   gh secret set ASC_KEY_P8 --repo mortukans/personal-ai-assistant
 
 # the distribution cert, base64 (no newlines)
