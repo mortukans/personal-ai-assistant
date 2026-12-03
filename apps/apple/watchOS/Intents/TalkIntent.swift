@@ -5,9 +5,9 @@ import SwiftUI
 /// Action button, Siri, or a Shortcut. The intent only OPENS the app to the mic screen — it never
 /// records or submits on its own (no background side effects; the user drives the capture).
 struct StartTalkIntent: AppIntent {
-    static var title: LocalizedStringResource = "Talk to Assistant"
-    static var description = IntentDescription("Open the assistant and start push-to-talk.")
-    static var openAppWhenRun: Bool = true
+    static let title: LocalizedStringResource = "Talk to Assistant"
+    static let description = IntentDescription("Open the assistant and start push-to-talk.")
+    static let openAppWhenRun: Bool = true
 
     @MainActor
     func perform() async throws -> some IntentResult {
