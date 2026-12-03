@@ -19,7 +19,7 @@ enum AudioRecorderControllerPresenter {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("ptt-\(UUID().uuidString).m4a")
         let options: [AnyHashable: Any] = [
             WKAudioRecorderControllerOptionsMaximumDurationKey: maxDuration,
-            WKAudioRecorderControllerOptionsActionButtonTitleKey: "Send",
+            WKAudioRecorderControllerOptionsActionTitleKey: "Send",
             WKAudioRecorderControllerOptionsAutorecordKey: true
         ]
         controller.presentAudioRecorderController(withOutputURL: url,
