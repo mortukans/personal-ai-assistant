@@ -76,7 +76,9 @@ enum ISO8601 {
 
     static func date(from s: String) -> Date? { flexible.date(from: s) }
 
-    struct Flexible {
+    // ISO8601DateFormatter is a non-Sendable class, but these are configured once and only
+    // read (parsing is thread-safe on the modern formatters), so the struct is safe to share.
+    struct Flexible: @unchecked Sendable {
         private let withFraction: ISO8601DateFormatter = {
             let f = ISO8601DateFormatter()
             f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
