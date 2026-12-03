@@ -24,7 +24,7 @@ struct ApprovalCard: View {
                 Spacer()
                 Text(expired ? "Expired" : "Expires in \(Int(remaining))s")
                     .font(.caption.monospacedDigit())
-                    .foregroundStyle(expired ? .red : .secondary)
+                    .foregroundStyle(expired ? Color.red : Color.secondary)
             }
 
             Text(approval.actionSummary)

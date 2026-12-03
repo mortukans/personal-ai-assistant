@@ -110,7 +110,7 @@ private struct MessageBubble: View {
                 Text(message.content)
                     .padding(10)
                     .background(bubbleColor, in: RoundedRectangle(cornerRadius: 14))
-                    .foregroundStyle(message.role == .user ? .white : .primary)
+                    .foregroundStyle(message.role == .user ? Color.white : Color.primary)
                 if message.role == .assistant {
                     HStack(spacing: 8) {
                         if let p = message.provider {

@@ -22,7 +22,7 @@ struct WatchApprovalsView: View {
                             Spacer()
                             Text(approval.isActionable(asOf: now) ? "\(Int(approval.secondsRemaining(asOf: now)))s" : "expired")
                                 .font(.caption2.monospacedDigit())
-                                .foregroundStyle(approval.isActionable(asOf: now) ? .secondary : .red)
+                                .foregroundStyle(approval.isActionable(asOf: now) ? Color.secondary : Color.red)
                         }
                         Text(approval.actionSummary).font(.footnote).fixedSize(horizontal: false, vertical: true)
 
