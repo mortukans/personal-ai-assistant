@@ -57,6 +57,9 @@ DerivedData/
 # Node (if any tooling is added)
 node_modules/
 
+# Local CI log scratch
+/run.log
+
 # Editors / OS
 .idea/
 .vscode/
