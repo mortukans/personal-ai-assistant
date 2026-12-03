@@ -13,6 +13,7 @@ import WatchKit
 /// provided for teams that add a `WKInterfaceController` host.
 enum AudioRecorderControllerPresenter {
     #if canImport(WatchKit)
+    @MainActor
     static func present(from controller: WKInterfaceController,
                         maxDuration: TimeInterval = 15,
                         completion: @escaping (Result<URL, Error>) -> Void) {
