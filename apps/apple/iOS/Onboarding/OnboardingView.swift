@@ -98,8 +98,8 @@ struct OnboardingView: View {
             await model.didPair()
         } catch let e as APIError {
             error = e.userMessage
-        } catch {
-            error = error.localizedDescription
+        } catch let err {
+            error = err.localizedDescription
         }
     }
 }
