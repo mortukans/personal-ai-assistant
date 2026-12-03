@@ -2,7 +2,7 @@ import SwiftUI
 import AssistantKit
 
 enum Format {
-    static let relative: RelativeDateTimeFormatter = {
+    nonisolated(unsafe) static let relative: RelativeDateTimeFormatter = {
         let f = RelativeDateTimeFormatter()
         f.unitsStyle = .abbreviated
         return f

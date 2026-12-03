@@ -44,7 +44,7 @@ public struct AppConfig: Sendable {
 /// seconds tolerated, UTC `Z`. snake_case ↔ camelCase is handled explicitly per-model via
 /// CodingKeys (NOT via `.convertFromSnakeCase`, so decoding stays predictable for nested keys).
 public enum Wire {
-    public static let decoder: JSONDecoder = {
+    public nonisolated(unsafe) static let decoder: JSONDecoder = {
         let d = JSONDecoder()
         d.dateDecodingStrategy = .custom { decoder in
             let c = try decoder.singleValueContainer()
@@ -55,7 +55,7 @@ public enum Wire {
         return d
     }()
 
-    public static let encoder: JSONEncoder = {
+    public nonisolated(unsafe) static let encoder: JSONEncoder = {
         let e = JSONEncoder()
         e.dateEncodingStrategy = .custom { date, encoder in
             var c = encoder.singleValueContainer()
@@ -68,7 +68,7 @@ public enum Wire {
 /// ISO-8601 formatters. `flexible` accepts timestamps with or without fractional seconds
 /// (the contract fixtures use `...Z` without fractions; servers may add them).
 enum ISO8601 {
-    static let strict: ISO8601DateFormatter = {
+    nonisolated(unsafe) static let strict: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter()
         f.formatOptions = [.withInternetDateTime]
         return f
