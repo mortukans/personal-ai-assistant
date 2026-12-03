@@ -36,7 +36,6 @@ struct WatchPairingView: View {
                 Image(systemName: "applewatch.radiowaves.left.and.right").font(.title2)
                 Text("Pair this Watch").font(.headline)
                 TextField("Code", text: $code)
-                    .textFieldStyle(.roundedBorder)
                 if let error { Text(error).font(.caption2).foregroundStyle(.red) }
                 Button(busy ? "Pairing…" : "Pair") { Task { await pair() } }
                     .disabled(busy || code.isEmpty)
