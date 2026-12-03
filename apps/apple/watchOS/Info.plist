@@ -24,6 +24,8 @@
     <!-- Single-target watchOS app (SwiftUI App lifecycle). -->
     <key>WKApplication</key>
     <true/>
+    <key>ITSAppUsesNonExemptEncryption</key>
+    <false/>
     <!-- Companion iOS app bundle id. -->
     <key>WKCompanionAppBundleIdentifier</key>
     <string>lv.assistant</string>
@@ -39,13 +41,7 @@
     <key>ASSISTANT_BACKEND_URL</key>
     <string>http://localhost:8077</string>
 
-    <!-- Remote notifications for silent-push refetch. -->
-    <key>WKBackgroundModes</key>
-    <array>
-        <string>remote-notification</string>
-    </array>
-
-    <!-- Allow the localhost dev backend over HTTP. Remove for production (HTTPS only). -->
+<!-- Allow the localhost dev backend over HTTP. Remove for production (HTTPS only). -->
     <key>NSAppTransportSecurity</key>
     <dict>
         <key>NSAllowsLocalNetworking</key>
