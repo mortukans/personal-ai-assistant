@@ -235,7 +235,9 @@ def decide_tool_use(
             if tool_name in {"Glob", "Grep"}:
                 return True, "search rooted at the worktree"
             return False, f"{tool_name} denied: no path given"
-        candidate = Path(raw)
+        # Backslashes count as separators on every platform (conservative: a POSIX file
+        # name containing a backslash is refused rather than letting "..\..\x" through).
+        candidate = Path(str(raw).replace("\\", "/"))
         if not candidate.is_absolute():
             candidate = Path(policy.worktree) / candidate
         if not validate_within_roots(candidate, (policy.worktree,)):

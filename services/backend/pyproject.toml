@@ -5,7 +5,9 @@ description = "Personal AI Assistant — orchestration backend (FastAPI, policy 
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "fastapi>=0.115",
+    # Pinned: fastapi 0.165.1 + opentelemetry-api 1.46 break at import (telemetry get_logger signature).
+    "fastapi>=0.165,<0.166",
+    "opentelemetry-api<1.46",
     "uvicorn[standard]>=0.30",
     "sqlmodel>=0.0.22",
     "pydantic>=2.9",

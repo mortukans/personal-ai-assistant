@@ -29,6 +29,7 @@ def default_spool_dir() -> Path:
 # repo's ``.git/worktrees/<name>`` entry) pushes past MAX_PATH ("'$GIT_DIR' too big",
 # "Filename too long"), independent of core.longpaths. Keep the worktree root short.
 WORKTREE_DIR_MAX_LEN = 110
+_IS_WINDOWS = os.name == "nt"
 
 
 def default_worktree_dir() -> Path:
@@ -39,7 +40,7 @@ def default_worktree_dir() -> Path:
     so deep checkouts still work. Override with ``WORKER_WORKTREE_DIR``.
     """
     preferred = WORKER_DIR / "var" / "worktrees"
-    if os.name != "nt" or len(str(preferred)) <= WORKTREE_DIR_MAX_LEN:
+    if not _IS_WINDOWS or len(str(preferred)) <= WORKTREE_DIR_MAX_LEN:
         return preferred
     base = os.environ.get("LOCALAPPDATA") or str(Path.home() / ".local" / "share")
     return Path(base) / "assistant-worker" / "worktrees"
