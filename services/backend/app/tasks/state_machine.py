@@ -4,6 +4,10 @@ created → validated → queued → claimed → running → awaiting_approval �
         → completed | failed | canceled | expired
 
 Recovery edges (§10): claimed / running / awaiting_approval → queued.
+Inline answers (§13): an ``assistant.query`` task is answered by the chat provider
+at creation and goes validated → completed (``task.answered``) without ever being
+queued. An approval decision (approved OR rejected) returns the task from
+awaiting_approval to running; the worker finalizes it.
 Only ``POST /v1/tasks/{id}/result`` finalizes a task; terminal worker *events*
 (``task.completed`` / ``task.failed`` / ``task.canceled``) are stored but never
 change state.
@@ -27,7 +31,8 @@ TERMINAL = frozenset({COMPLETED, FAILED, CANCELED, EXPIRED})
 # Allowed forward (and recovery) transitions.
 TRANSITIONS: dict[str, frozenset[str]] = {
     CREATED: frozenset({VALIDATED, FAILED, CANCELED}),
-    VALIDATED: frozenset({QUEUED, FAILED, CANCELED}),
+    # validated → completed is the inline-answer path (assistant.query, §13).
+    VALIDATED: frozenset({QUEUED, COMPLETED, FAILED, CANCELED}),
     QUEUED: frozenset({CLAIMED, CANCELED, EXPIRED}),
     # claimed/running/awaiting_approval may return to queued during stale-lease
     # recovery (fresh attempt). A worker may ask for approval straight from claimed.
@@ -72,3 +77,12 @@ EVENT_STATE: dict[str, str] = {
 
 # Worker events that are informational only (stored, never change state).
 INFORMATIONAL_TERMINAL_EVENTS = frozenset({"task.completed", "task.failed", "task.canceled"})
+
+# Every event type the backend emits or accepts (contracts/events/event-envelope.schema.json).
+EVENT_TYPES = frozenset({
+    "task.created", "task.validated", "task.queued", "task.claimed",
+    "task.started", "task.progress", "task.analyzing", "task.modifying",
+    "task.test_run.completed", "task.awaiting_approval", "task.approval.decided",
+    "task.diff.ready", "task.answered", "task.completed", "task.failed", "task.canceled",
+    "task.expired",
+})

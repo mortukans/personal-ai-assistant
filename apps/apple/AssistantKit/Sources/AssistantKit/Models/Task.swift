@@ -79,6 +79,23 @@ public struct TaskCreate: Codable, Sendable, Hashable {
         self.maxRuntimeSeconds = maxRuntimeSeconds
         self.requiresReview = requiresReview
     }
+
+    /// Build the `POST /v1/tasks` body from an assistant-proposed task once the user confirmed it
+    /// (BUILD_SPEC §13). The client mints its OWN `client_request_id` (fresh UUID by default); the
+    /// turn's id is never reused. `workerId` is optional: the backend binds a project task to the
+    /// project's worker, so callers that know it may pass it, others leave it nil.
+    public init(from proposed: ProposedTask,
+                clientRequestId: String = UUID().uuidString.lowercased(),
+                workerId: String? = nil) {
+        self.init(clientRequestId: clientRequestId,
+                  projectId: proposed.projectId,
+                  workerId: workerId,
+                  taskType: proposed.taskType,
+                  instruction: proposed.instruction,
+                  requestedCapabilities: proposed.requestedCapabilities,
+                  maxRuntimeSeconds: proposed.maxRuntimeSeconds,
+                  requiresReview: proposed.requiresReview)
+    }
 }
 
 /// Response for `GET /v1/tasks/{id}`. Matches openapi `TaskDetail` (Task + extras).
@@ -87,6 +104,10 @@ public struct TaskDetail: Codable, Sendable, Identifiable, Hashable {
     public let latestSequence: Int?
     public let result: CodingResult?
     public let pendingApproval: Approval?
+    /// The most recently created approval of the task, decided or not (BUILD_SPEC §13). Lets the
+    /// detail screen say "push approved/rejected at …" after the decision, when `pendingApproval`
+    /// is already nil. `nil` from an older backend.
+    public let lastApproval: Approval?
     public let branch: String?
     /// Metadata for the task's uploaded artifacts (diff, logs). Empty when absent (older backend).
     public let artifacts: [ArtifactMeta]
@@ -113,6 +134,7 @@ public struct TaskDetail: Codable, Sendable, Identifiable, Hashable {
         self.latestSequence = try c.decodeIfPresent(Int.self, forKey: .latestSequence)
         self.result = try c.decodeIfPresent(CodingResult.self, forKey: .result)
         self.pendingApproval = try c.decodeIfPresent(Approval.self, forKey: .pendingApproval)
+        self.lastApproval = try c.decodeIfPresent(Approval.self, forKey: .lastApproval)
         self.branch = try c.decodeIfPresent(String.self, forKey: .branch)
         self.artifacts = try c.decodeIfPresent([ArtifactMeta].self, forKey: .artifacts) ?? []
         self.maxRuntimeSeconds = try c.decodeIfPresent(Int.self, forKey: .maxRuntimeSeconds)
@@ -125,6 +147,7 @@ public struct TaskDetail: Codable, Sendable, Identifiable, Hashable {
         try c.encodeIfPresent(latestSequence, forKey: .latestSequence)
         try c.encodeIfPresent(result, forKey: .result)
         try c.encodeIfPresent(pendingApproval, forKey: .pendingApproval)
+        try c.encodeIfPresent(lastApproval, forKey: .lastApproval)
         try c.encodeIfPresent(branch, forKey: .branch)
         try c.encode(artifacts, forKey: .artifacts)
         try c.encodeIfPresent(maxRuntimeSeconds, forKey: .maxRuntimeSeconds)
@@ -135,6 +158,7 @@ public struct TaskDetail: Codable, Sendable, Identifiable, Hashable {
         case latestSequence = "latest_sequence"
         case result
         case pendingApproval = "pending_approval"
+        case lastApproval = "last_approval"
         case branch
         case artifacts
         case maxRuntimeSeconds = "max_runtime_seconds"
@@ -143,9 +167,11 @@ public struct TaskDetail: Codable, Sendable, Identifiable, Hashable {
 
     public init(task: AssistantTask, latestSequence: Int?, result: CodingResult?,
                 pendingApproval: Approval?, branch: String?, artifacts: [ArtifactMeta] = [],
-                maxRuntimeSeconds: Int? = nil, requiresReview: Bool? = nil) {
+                maxRuntimeSeconds: Int? = nil, requiresReview: Bool? = nil,
+                lastApproval: Approval? = nil) {
         self.task = task; self.latestSequence = latestSequence; self.result = result
-        self.pendingApproval = pendingApproval; self.branch = branch; self.artifacts = artifacts
+        self.pendingApproval = pendingApproval; self.lastApproval = lastApproval
+        self.branch = branch; self.artifacts = artifacts
         self.maxRuntimeSeconds = maxRuntimeSeconds; self.requiresReview = requiresReview
     }
 }

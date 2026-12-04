@@ -13,11 +13,12 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from sqlmodel import Session
 from starlette.concurrency import run_in_threadpool
 
+from ..assistant import answer_query
 from ..config import Settings, get_settings
 from ..db import Task, get_engine, get_session
 from ..errors import forbidden, payload_too_large, validation
 from ..logging_config import client_request_id_var, get_logger, log_event, task_id_var
-from ..policy import pending_approval_for_task
+from ..policy import last_approval_for_task, pending_approval_for_task
 from ..schemas import (
     ApprovalOut,
     ArtifactMeta,
@@ -57,14 +58,24 @@ def list_tasks(
 
 
 @router.post("/v1/tasks")
-def create_task(
+async def create_task(
     body: TaskCreate,
     ctx: DeviceContext = Depends(require_device),
     session: Session = Depends(get_session),
+    settings: Settings = Depends(get_settings),
 ) -> JSONResponse:
+    """Create a task idempotently.
+
+    ``coding.request`` is queued for the project's worker. ``assistant.query`` is
+    answered inline by the chat provider and finalized ``completed`` right here
+    (BUILD_SPEC §13): it is never queued, never claimed.
+    """
     client_request_id_var.set(body.client_request_id)
-    result = service.create_task(session, ctx.user, body)
+    inline = body.task_type == "assistant.query"
+    result = service.create_task(session, ctx.user, body, enqueue=not inline)
     task_id_var.set(result.task.id)
+    if inline and result.created:
+        await answer_query(session, result.task, settings)
     session.commit()
     log_event(
         log, 20, "task.create",
@@ -75,24 +86,27 @@ def create_task(
     return JSONResponse(status_code=201 if result.created else 200, content=payload)
 
 
+def _approval_out(a) -> ApprovalOut | None:
+    if a is None:
+        return None
+    return ApprovalOut(
+        id=a.id, task_id=a.task_id, action_summary=a.action_summary,
+        action_hash=a.action_hash, risk_level=a.risk_level,
+        expires_at=a.expires_at, nonce=a.nonce,
+        decision=a.decision, decided_at=a.decided_at, decided_by=a.decided_by,
+    )
+
+
 def _task_detail(session: Session, task) -> TaskDetail:
     result = service.latest_result(session, task.id)
-    pending = pending_approval_for_task(session, task.id)
-    pending_out = None
-    if pending is not None:
-        pending_out = ApprovalOut(
-            id=pending.id, task_id=pending.task_id, action_summary=pending.action_summary,
-            action_hash=pending.action_hash, risk_level=pending.risk_level,
-            expires_at=pending.expires_at, nonce=pending.nonce,
-            decision=pending.decision, decided_at=pending.decided_at,
-        )
     base = task_out(task).model_dump()
     return TaskDetail(
         **base,
         latest_sequence=service.latest_sequence(session, task.id),
         granted_capabilities=caps(task.granted_capabilities),
         result=CodingResult(**result) if result else None,
-        pending_approval=pending_out,
+        pending_approval=_approval_out(pending_approval_for_task(session, task.id)),
+        last_approval=_approval_out(last_approval_for_task(session, task.id)),
         branch=(result or {}).get("branch"),
         artifacts=_artifact_list(session, task.id),
     )

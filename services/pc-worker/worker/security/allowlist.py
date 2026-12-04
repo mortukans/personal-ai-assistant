@@ -4,11 +4,14 @@ The worker never runs ``shell=True`` with raw model/user text. Every subprocess 
 either (a) a named test/build command resolved from the per-project allowlist to a
 fixed ``argv`` list, or (b) a git invocation whose subcommand is on the git allowlist.
 ``git push`` is NOT on the default git allowlist; it is reachable only through an
-explicitly authorized path (BUILD_SPEC §7, test CODE-03).
+explicitly authorized path (BUILD_SPEC §7, test CODE-03), and even then only in
+exactly one shape: ``git -C <worktree> push origin HEAD:refs/heads/<branch>``
+(BUILD_SPEC §13). The model's own disallow list is unchanged: Claude never pushes.
 """
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 
 # Characters that must never appear in an allowlisted argument. Because we always
@@ -78,6 +81,46 @@ _DEFAULT_GIT_SUBCOMMANDS = frozenset(
 # Subcommands that only run when a fresh approval is in hand.
 _AUTHORIZED_GIT_SUBCOMMANDS = frozenset({"push"})
 
+# The ONLY push the worker ever runs (BUILD_SPEC §13): the current worktree HEAD to
+# the same-named branch on ``origin``. No force, no tags, no other remote/refspec.
+PUSH_REMOTE = "origin"
+_BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
+
+
+def branch_name_ok(branch: str) -> bool:
+    """A plain branch name: no leading dash/dot, no ``..``, no ``@{``, no trailing ``/``."""
+    return bool(
+        branch
+        and _BRANCH_RE.match(branch)
+        and ".." not in branch
+        and "@{" not in branch
+        and not branch.endswith("/")
+        and not branch.endswith(".lock")
+        and "//" not in branch
+    )
+
+
+def push_argv(worktree: str, branch: str) -> list[str]:
+    """The allowlisted push argv tail: ``-C <worktree> push origin HEAD:refs/heads/<branch>``."""
+    if not branch_name_ok(branch):
+        raise GitCommandNotAllowed(f"refusing to push to branch name {branch!r}")
+    return ["-C", worktree, "push", PUSH_REMOTE, f"HEAD:refs/heads/{branch}"]
+
+
+def _push_shape_ok(args: list[str]) -> bool:
+    try:
+        idx = args.index("push")
+    except ValueError:
+        return False
+    before, after = args[:idx], args[idx + 1:]
+    # Only ``-C <worktree>`` may precede ``push`` (no ``-c`` overrides, no flags).
+    if before and (len(before) != 2 or before[0] != "-C"):
+        return False
+    if len(after) != 2 or after[0] != PUSH_REMOTE:
+        return False
+    prefix = "HEAD:refs/heads/"
+    return after[1].startswith(prefix) and branch_name_ok(after[1][len(prefix):])
+
 
 @dataclass(slots=True)
 class GitAllowlist:
@@ -88,18 +131,25 @@ class GitAllowlist:
         """Validate a git argv tail (everything after ``git``).
 
         ``authorized=True`` additionally permits the approval-gated subcommands
-        (currently ``push``). Returns the validated args.
+        (currently ``push``), and ``push`` is accepted only in its single allowed
+        shape (``-C <worktree> push origin HEAD:refs/heads/<branch>``). Returns the
+        validated args.
         """
         args = _validate_argv_git(args)
         sub = _first_subcommand(args)
         if sub in self.allowed:
             return args
         if sub in self.authorized:
-            if authorized:
-                return args
-            raise GitCommandNotAllowed(
-                f"git {sub!r} requires a fresh, granted approval and was not authorized"
-            )
+            if not authorized:
+                raise GitCommandNotAllowed(
+                    f"git {sub!r} requires a fresh, granted approval and was not authorized"
+                )
+            if sub == "push" and not _push_shape_ok(args):
+                raise GitCommandNotAllowed(
+                    "git push is allowed only as "
+                    f"'-C <worktree> push {PUSH_REMOTE} HEAD:refs/heads/<branch>'; got {args!r}"
+                )
+            return args
         raise GitCommandNotAllowed(f"git subcommand {sub!r} is not allowlisted")
 
 

@@ -176,8 +176,15 @@ def _validate_create_ownership(session: Session, owner: User, body) -> None:
             raise validation("worker_id does not match the project's worker")
 
 
-def create_task(session: Session, owner: User, body) -> CreateResult:
-    """Create a task idempotently keyed on (owner_id, client_request_id)."""
+def create_task(
+    session: Session, owner: User, body, *, enqueue: bool = True
+) -> CreateResult:
+    """Create a task idempotently keyed on (owner_id, client_request_id).
+
+    ``enqueue=False`` stops at ``validated`` (no ``task.queued`` event, never
+    claimable): the inline-answer path for ``assistant.query`` (§13), which the
+    caller finalizes with :func:`finalize_answer`.
+    """
     existing = session.exec(
         select(Task).where(
             Task.owner_id == owner.id,
@@ -226,13 +233,14 @@ def create_task(session: Session, owner: User, body) -> CreateResult:
 
     emit_event(session, task.id, "task.created", {})
     set_state(session, task, sm.VALIDATED, event_type="task.validated", payload={})
-    set_state(
-        session,
-        task,
-        sm.QUEUED,
-        event_type="task.queued",
-        payload={"granted_capabilities": granted},
-    )
+    if enqueue:
+        set_state(
+            session,
+            task,
+            sm.QUEUED,
+            event_type="task.queued",
+            payload={"granted_capabilities": granted},
+        )
     record_audit(
         session,
         action="task.create",
@@ -242,6 +250,46 @@ def create_task(session: Session, owner: User, body) -> CreateResult:
         detail={"task_type": task.type, "requested_capabilities": requested},
     )
     return CreateResult(task=task, created=True)
+
+
+def finalize_answer(
+    session: Session, task: Task, *, answer: str | None, provider: str, model: str,
+    error: str | None = None,
+) -> dict:
+    """Finalize an inline-answered ``assistant.query`` task (BUILD_SPEC §13).
+
+    Emits ``task.answered`` and completes the task with the fixed result shape;
+    when the provider failed (``answer`` is None) the task is ``failed`` with the
+    error, never left dangling. Returns the stored result.
+    """
+    ok = answer is not None
+    result = {
+        "task_id": task.id,
+        "status": "completed" if ok else "failed",
+        "project_id": task.project_id,
+        "branch": None,
+        "summary": answer,
+        "files_changed": [],
+        "test_results": [],
+        "review_required": False,
+        "artifacts": [],
+        "commit_created": False,
+        "pushed": False,
+        "error": None if ok else (error or "chat provider failed"),
+    }
+    _store_result(session, task, result)
+    if ok:
+        emit_event(session, task.id, "task.answered", {"provider": provider, "model": model})
+        set_state(session, task, sm.COMPLETED, event_type="task.completed",
+                  payload={"review_required": False})
+    else:
+        set_state(session, task, sm.FAILED, event_type="task.failed",
+                  payload={"error": result["error"]})
+    record_audit(
+        session, action="task.answer", outcome="ok" if ok else "error",
+        actor_id="system", resource_id=task.id, detail={"provider": provider, "model": model},
+    )
+    return result
 
 
 def list_tasks(session: Session, owner: User, status: str | None) -> list[Task]:
@@ -278,10 +326,16 @@ def queued_candidates(session: Session, worker: Worker) -> list[tuple[str, str |
 
     A task bound to a project is claimable only by that project's worker; an
     unbound task is claimable by any worker of the owner (or the one it names).
+    Only ``coding.request`` tasks are ever claimable: ``assistant.query`` is
+    answered inline and never queued (§13; filtered here as defence in depth).
     """
     stmt = (
         select(Task.id, Task.project_id, Task.worker_id)
-        .where(Task.owner_id == worker.user_id, Task.state == sm.QUEUED)
+        .where(
+            Task.owner_id == worker.user_id,
+            Task.state == sm.QUEUED,
+            Task.type == "coding.request",
+        )
         .order_by(Task.created_at)
     )
     out: list[tuple[str, str | None]] = []
@@ -810,7 +864,10 @@ def expire_overrun_tasks(session: Session, settings: Settings) -> list[str]:
     """Expire claimed/running tasks past ``max_runtime_seconds + runtime_grace``.
 
     Server-side backstop for a worker that ignores its runtime cap. The lease
-    is deleted so the task cannot be recovered into another attempt.
+    is deleted so the task cannot be recovered into another attempt. Tasks in
+    ``awaiting_approval`` are skipped (the approval TTL bounds that wait), and a
+    task that came back from an approval decision is measured from
+    ``resumed_at`` so the time spent waiting never counts as runtime (§13).
     """
     now = utcnow()
     rows = session.exec(
@@ -818,7 +875,7 @@ def expire_overrun_tasks(session: Session, settings: Settings) -> list[str]:
     ).all()
     expired: list[str] = []
     for task in rows:
-        started = task.claimed_at or task.updated_at
+        started = task.resumed_at or task.claimed_at or task.updated_at
         cap = (task.max_runtime_seconds or DEFAULT_MAX_RUNTIME_SECONDS)
         deadline = parse_iso(started) + timedelta(seconds=cap + settings.runtime_grace_seconds)
         if now <= deadline:

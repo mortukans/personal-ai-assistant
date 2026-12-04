@@ -168,6 +168,23 @@ class Workspace:
         """Evidence that the branch moved past ``base_head``."""
         return self._git.rev_parse_head(self.worktree_path) != self.base_head
 
+    def head(self) -> str:
+        return self._git.rev_parse_head(self.worktree_path)
+
+    def has_origin(self) -> bool:
+        """Whether the repo has a remote named ``origin`` (the only push target)."""
+        return self._git.has_remote(self.repo_path)
+
+    def remote_branch_tip(self) -> str | None:
+        """``refs/remotes/origin/<branch>`` of this attempt's branch, if the repo has it."""
+        return self._git.remote_refs(self.repo_path).get(f"refs/remotes/origin/{self.branch}")
+
+    def push_branch(self, *, authorized: bool) -> None:
+        """Push this attempt's branch to ``origin`` — only after a matching approval."""
+        if not self.policy.allows(Capability.GIT_PUSH):
+            raise WorkspaceError("git_push capability not granted; refusing to push")
+        self._git.push_branch(self.worktree_path, self.branch, authorized=authorized)
+
     def request_cancel(self, reason: str = "canceled") -> None:
         if self.cancel_reason is None:
             self.cancel_reason = reason

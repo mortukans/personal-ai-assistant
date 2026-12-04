@@ -62,7 +62,13 @@ final class AppModel: ObservableObject {
 
     private func makeChat(api: APIClient) -> ChatViewModel {
         // Read the toggle live (review finding 3.2): never capture the Bool once.
-        ChatViewModel(api: api, voiceEnabled: { [weak self] in self?.voiceEnabled ?? true })
+        ChatViewModel(api: api,
+                      voiceEnabled: { [weak self] in self?.voiceEnabled ?? true },
+                      workerForProject: { [weak self] projectId in
+                          self?.projects.first { $0.id == projectId }?.workerId
+                      },
+                      // A task created from a chat proposal shows up in Tasks right away (§13).
+                      onTaskCreated: { [weak self] in await self?.taskStore.refreshTasks() })
     }
 
     func bootstrap() async {

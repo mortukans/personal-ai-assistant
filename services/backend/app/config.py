@@ -33,6 +33,8 @@ class Settings(BaseSettings):
     stt_provider: str = "mock"  # mock | openai
     tts_provider: str = "mock"  # mock | elevenlabs | openai
     chat_model: str = "claude-opus-5-5"
+    # Upper bound on tokens per chat completion (Anthropic adapter; §13).
+    chat_max_tokens: int = 1024
 
     # Secrets — blank by default (offline/mock). Accessed via SecretStore.
     anthropic_api_key: str = ""

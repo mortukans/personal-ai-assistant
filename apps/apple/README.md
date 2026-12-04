@@ -34,6 +34,7 @@ apps/apple/
 │  │  │  ├─ Event.swift           ← Event, EventCreate
 │  │  │  ├─ CodingResult.swift    ├─ Approval.swift  ├─ Device.swift  ├─ Worker.swift
 │  │  │  ├─ Project.swift  ├─ Conversation.swift  └─ Auth.swift (TokenPair, Me, pairing, Health, Transcription)
+│  │  │  └─ AssistantTurn.swift   ← AssistantTurnRequest / AssistantTurn / ProposedTask / ConversationSummary (§13)
 │  │  ├─ Networking/
 │  │  │  ├─ APIClient.swift       ← every endpoint; Bearer injection; 401→refresh retry
 │  │  │  ├─ APIError.swift        ← typed errors (incl. .offline)
@@ -42,7 +43,10 @@ apps/apple/
 │  │  ├─ Auth/
 │  │  │  ├─ TokenStore.swift      ← KeychainTokenStore (Security) + InMemoryTokenStore
 │  │  │  └─ TokenProvider.swift   ← actor; one-refresh-at-a-time; self-refresh
-│  │  ├─ Voice/VoiceInput.swift   ← VoiceFallbackPolicy (VOICE-01, pure/testable)
+│  │  ├─ Voice/
+│  │  │  ├─ VoiceInput.swift         ← VoiceFallbackPolicy (VOICE-01, pure/testable)
+│  │  │  ├─ RecorderStopReason.swift ← manual vs cap auto-stop classification (pure/testable)
+│  │  │  └─ WatchMicFlow.swift       ← watch push-to-talk phase reducer (pure/testable)
 │  │  └─ Connectivity/
 │  │     ├─ WatchSnapshot.swift          ← opportunistic phone→watch snapshot type
 │  │     └─ WatchSnapshotPublisher.swift ← updateApplicationContext push (phone or watch)
@@ -51,7 +55,8 @@ apps/apple/
 │     ├─ Support/StubTransport.swift
 │     ├─ ModelCodableTests.swift  ├─ APIClientTests.swift  ├─ TaskStoreStateTests.swift
 │     ├─ VoiceFallbackTests.swift ├─ SubmissionPolicyTests.swift ├─ WatchSnapshotTests.swift
-│     ├─ PairingAndBackendURLTests.swift └─ TransportErrorMappingTests.swift
+│     ├─ PairingAndBackendURLTests.swift ├─ TransportErrorMappingTests.swift
+│     ├─ RecorderStopReasonTests.swift └─ WatchMicFlowTests.swift
 │
 ├─ iOS/                           ← iOS App target source (SwiftUI)
 │  ├─ App/ (AssistantApp @main, AppModel, RootView, PushDelegate)
@@ -171,6 +176,43 @@ polls every ~10 s while active.
    worker, capabilities, runtime cap and review flag and a fresh idempotency key, and tells you
    its id (or why nothing was submitted).
 
+### Asking, proposing and approving (Phase 5)
+
+Both clients go through the **intent step** `POST /v1/assistant/turns` (BUILD_SPEC §13): the server
+answers *or* proposes a task; it never creates one. A task exists only after the user confirms and
+the client itself calls `POST /v1/tasks` with its own fresh `client_request_id`
+(`TaskCreate(from: proposedTask)`).
+
+- **Phone chat.** Assistant tab → type or dictate → Send → `{source: "phone", conversation_id}`
+  (the newest conversation from `GET /v1/conversations` is resumed; the first turn creates one).
+  An answer is appended as the assistant bubble (speakable, mute respected). A proposed task is
+  shown as an inline card — project, instruction, capabilities, cap, review flag — with
+  **Create task / Dismiss**; Create → banner "Task created · <8-char id>" and the Tasks list
+  refreshes. On any failure the user message stays and no reply is invented.
+- **Watch push-to-talk.** Mic → record (15 s cap) → transcript shown with **Confirm / Retry**
+  (Retry discards; nothing is sent) → Confirm → `{source: "watch"}`. An answer is shown and spoken
+  once (plus a replay button; `watchMuted` respected). A proposed task is shown as
+  `"<project>: <instruction>"` with **Run / Cancel**; Run → `POST /v1/tasks` → "Task <id> created"
+  and the Tasks list refreshes. Offline/error phases say plainly that nothing was sent (WATCH-02).
+  The phase transitions are the pure `WatchMicFlow` reducer in AssistantKit.
+- **Recorder auto-stop (both platforms).** Hitting the duration cap is handled exactly like a
+  manual stop: the recorder's `onAutoStop` hands the clip to the view-model, which transcribes it
+  (phone → draft field, watch → Confirm/Retry). `RecorderStopReason` tells a cap stop from
+  `stop()`/`cancel()`; a clip is never discarded by the cap, and cancel still deletes the file.
+- **Watch audio fallback.** If the AAC recorder cannot start, the watch retries once with Linear PCM
+  16 kHz mono 16-bit (`.wav`) and uploads it as `audio/wav`.
+- **Approvals (git_push).** Home, the task detail and the watch show the approval's
+  `action_summary` verbatim (the exact `git push origin <branch>`), the countdown and the action
+  fingerprint; deny-on-expiry disables the buttons. Every decision re-fetches the task and the
+  pending list. After the decision the detail shows one line, "Push approved/rejected at …", from
+  `TaskDetail.last_approval`; a rejection leaves the task `running` (the worker finishes without
+  pushing) — it is not a failure.
+- **Watch background refresh.** When the app leaves the foreground, and again after every
+  background refresh, the watch schedules `WKApplication.scheduleBackgroundRefresh` ~15 min ahead.
+  The refresh (delivered to `WatchDelegate` as `WKApplicationRefreshBackgroundTask`) re-fetches
+  tasks + pending approvals and plays the approval haptic when an approval id not seen before
+  appears.
+
 ### Build & test
 - Open the project in Xcode on a Mac; select the iOS or Watch scheme and Run.
 - Unit tests: `cd apps/apple/AssistantKit && swift test` (runs on the Mac host, no simulator), or run
@@ -203,8 +245,10 @@ polls every ~10 s while active.
   an authenticated call triggers exactly one refresh-and-retry (collapsed by the `TokenProvider`
   actor); a failed refresh clears the session and routes to onboarding.
 - **Voice (VOICE-01).** `VoiceFallbackPolicy` (pure, tested) decides voice vs. text: mic denied /
-  unavailable / feature off → **text entry only**, with copy. Recording caps duration; a transcript
-  is shown for review and **never auto-submitted**.
+  unavailable / feature off → **text entry only**, with copy. Recording caps duration (a cap stop is
+  transcribed like a manual stop); a transcript is shown for review and **never auto-submitted**.
+- **The human confirms before a task exists.** `/v1/assistant/turns` only answers or proposes;
+  the task is created by the client after Create task (phone) / Run (watch), never implicitly.
 - **Accessibility.** Dynamic Type (text styles throughout), VoiceOver labels/values on chips,
   approvals, timeline, recorder; non-colour cues (lock glyph for sensitive risk, "Recording" label);
   TTS is mutable (no-audio mode).
@@ -219,8 +263,10 @@ polls every ~10 s while active.
 
 | Area | Test file | IDs / invariants |
 |---|---|---|
-| Model Codable vs. contract fixtures | `ModelCodableTests` | enum raw values, capability→risk map, approval deny-on-expiry, unknown-event tolerance, `TaskDetail.artifacts` (default empty; diff found by `kind`; unknown kinds tolerated) |
-| APIClient request building + 401 refresh | `APIClientTests` | **AUTH-02**; path/method/headers/body; query & event cursor; 409 conflict (**APR-01/02** surface); multipart upload shape; artifact list + raw-text fetch (UTF-8 with replacement, 404 → `.notFound`) |
+| Model Codable vs. contract fixtures | `ModelCodableTests` | enum raw values, capability→risk map, approval deny-on-expiry, unknown-event tolerance, `TaskDetail.artifacts` (default empty; diff found by `kind`; unknown kinds tolerated); `AssistantTurn` answer vs proposed task, `TaskCreate(from:)` fresh key, `TaskDetail.last_approval` + `decided_by`, `ConversationSummary` |
+| APIClient request building + 401 refresh | `APIClientTests` | **AUTH-02**; path/method/headers/body; query & event cursor; 409 conflict (**APR-01/02** surface); multipart upload shape; artifact list + raw-text fetch (UTF-8 with replacement, 404 → `.notFound`); `POST /v1/assistant/turns` body (`source`, optional `conversation_id`); `GET /v1/conversations` |
+| Watch push-to-talk reducer | `WatchMicFlowTests` | auto-stop → transcribing; Confirm → sending; Retry → idle; answer vs proposed task; Run → creatingTask → taskCreated; Cancel → idle; offline/error honesty; recording only from resting phases |
+| Recorder stop classification | `RecorderStopReasonTests` | app stop = manual (not re-reported); cap = continue to transcription; failed finish = reported with no clip |
 | View-model state transitions | `TaskStoreStateTests` | drafted→submitted→executing→succeeded/failed; **no false success**; lossless event merge; **WATCH-02** offline keeps draft |
 | Voice fallback | `VoiceFallbackTests` | **VOICE-01** (granted/undetermined/denied/disabled/no-hardware) |
 | Submission honesty | `SubmissionPolicyTests` | **WATCH-02** at policy level |

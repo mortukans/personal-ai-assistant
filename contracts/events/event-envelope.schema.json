@@ -15,11 +15,12 @@
         "task.created", "task.validated", "task.queued", "task.claimed",
         "task.started", "task.progress", "task.analyzing", "task.modifying",
         "task.test_run.completed", "task.awaiting_approval", "task.approval.decided",
-        "task.diff.ready", "task.completed", "task.failed", "task.canceled", "task.expired"
+        "task.diff.ready", "task.answered", "task.completed", "task.failed", "task.canceled",
+        "task.expired"
       ]
     },
     "occurred_at": { "type": "string", "format": "date-time" },
-    "payload": { "type": "object", "description": "Type-specific; e.g. {passed:81,failed:0} for task.test_run.completed" },
+    "payload": { "type": "object", "description": "Type-specific; e.g. {passed:81,failed:0} for task.test_run.completed; {provider, model} for task.answered (an assistant.query answered inline, BUILD_SPEC §13); {capability, action_summary, risk_level, branch, commit} for task.awaiting_approval; {decision} for task.approval.decided" },
     "visibility": { "type": "string", "enum": ["owner"], "default": "owner" }
   }
 }

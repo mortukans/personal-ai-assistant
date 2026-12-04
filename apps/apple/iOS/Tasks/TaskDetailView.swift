@@ -35,6 +35,16 @@ struct TaskDetailView: View {
                     }
                     .listRowInsets(EdgeInsets()).listRowBackground(Color.clear)
                 }
+            } else if let last = detail?.lastApproval, let decision = last.decision {
+                // The decided approval (BUILD_SPEC §13 `last_approval`): one small, honest line.
+                // A rejection leaves the task `running`; the worker finishes without pushing.
+                Section {
+                    Label(decidedLine(decision, at: last.decidedAt),
+                          systemImage: decision == .approved ? "checkmark.shield" : "xmark.shield")
+                        .font(.caption)
+                        .foregroundStyle(decision == .approved ? Color.green : Color.secondary)
+                        .accessibilityValue(last.actionSummary)
+                }
             }
 
             if let result = model.taskStore.verifiedOutcome(for: taskId) {
@@ -95,6 +105,13 @@ struct TaskDetailView: View {
 
     private var workerName: String? { model.workers.first { $0.id == task?.workerId }?.name }
     private var projectName: String? { model.projects.first { $0.id == task?.projectId }?.displayName }
+
+    /// "Push approved at 14:03" / "Push rejected at 14:03" (time omitted if the server sent none).
+    private func decidedLine(_ decision: ApprovalDecision, at date: Date?) -> String {
+        let verb = decision == .approved ? "approved" : "rejected"
+        guard let date else { return "Push \(verb)" }
+        return "Push \(verb) at \(date.formatted(date: .omitted, time: .shortened))"
+    }
 
     private func capabilitiesRow(_ caps: [Capability]) -> some View {
         ViewThatFits(in: .horizontal) {

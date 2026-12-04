@@ -75,7 +75,7 @@ extension Capability {
         case .runBuild: return "Allowlisted build commands only."
         case .formatCode: return "Runs the project's formatter."
         case .gitCommit: return "Needs approval. Commits stay on the PC; nothing is pushed."
-        case .gitPush: return "Needs a fresh approval each time. Not available until the approval loop ships."
+        case .gitPush: return "Needs a fresh approval each time: the worker pauses and asks before pushing (git_commit too)."
         case .networkAccess: return "Lets the worker reach the network during the task."
         }
     }
