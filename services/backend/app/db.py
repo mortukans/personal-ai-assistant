@@ -176,7 +176,10 @@ class Artifact(SQLModel, table=True):
     __tablename__ = "artifacts"
     id: str = Field(primary_key=True)
     task_id: str = Field(foreign_key="tasks.id", index=True)
-    kind: str  # 'diff' | 'log' | 'audio' | ...
+    kind: str  # 'diff' | 'log' | 'result' | 'audio' | ...
+    # Client-facing file name (e.g. patch.diff, unit-tests.log); never a path.
+    name: str = Field(default="")
+    size: int = Field(default=0)  # bytes
     storage_key: str
     content_hash: str | None = None
     created_at: str
@@ -282,6 +285,20 @@ def _migrate(engine: Engine) -> None:
             )
         if "claimed_at" not in cols:
             conn.exec_driver_sql("ALTER TABLE tasks ADD COLUMN claimed_at TEXT")
+
+        # Phase 3: artifacts carry a client-facing name and a byte size.
+        acols = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(artifacts)")}
+        if "name" not in acols:
+            conn.exec_driver_sql(
+                "ALTER TABLE artifacts ADD COLUMN name TEXT NOT NULL DEFAULT ''"
+            )
+            conn.exec_driver_sql(
+                "UPDATE artifacts SET name = 'result.json' WHERE kind = 'result' AND name = ''"
+            )
+        if "size" not in acols:
+            conn.exec_driver_sql(
+                "ALTER TABLE artifacts ADD COLUMN size INTEGER NOT NULL DEFAULT 0"
+            )
 
 
 def init_db(engine: Engine | None = None) -> None:

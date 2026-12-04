@@ -43,6 +43,10 @@ class GitOps:
             ["git", *validated],
             capture_output=True,
             text=True,
+            # Diffs are uploaded as bytes later; decode them as UTF-8 regardless of the
+            # console code page (Windows defaults to cp1252 otherwise).
+            encoding="utf-8",
+            errors="replace",
             timeout=self.timeout,
             check=False,
         )
@@ -93,29 +97,58 @@ class GitOps:
             return False
         return True
 
-    # -- change capture (staging only; NOT a commit) -------------------------
+    # -- change capture (index only; NOT a commit) ---------------------------
 
     def stage_all(self, worktree: str) -> None:
         self._run(["-C", worktree, "add", "-A"])
 
-    def capture_diff(self, worktree: str) -> DiffCapture:
-        """Stage everything and capture the real diff + changed file list.
+    def capture_diff(self, worktree: str, base_head: str = "HEAD") -> DiffCapture:
+        """Capture the real unified patch against ``base_head`` + the changed file list.
 
-        Staging updates only the worktree's index; it creates no commit, so no
-        ``git_write`` effect occurs (BUILD_SPEC §7).
+        Untracked files are registered as intent-to-add (``git add -A -N``) so they
+        appear in the patch as ``new file`` hunks; the patch is therefore complete and
+        re-applyable with ``git apply``. Intent-to-add only touches the worktree's
+        index — it creates no commit, so no ``git_write`` effect occurs (BUILD_SPEC §7).
         """
-        self.stage_all(worktree)
-        names = self._run(["-C", worktree, "diff", "--cached", "--name-only"])
+        self._run(["-C", worktree, "add", "-A", "-N"])
+        names = self._run(["-C", worktree, "diff", "--name-only", base_head, "--"])
         changed = [line.strip() for line in names.splitlines() if line.strip()]
-        diff_text = self._run(["-C", worktree, "diff", "--cached"])
+        diff_text = self._run(["-C", worktree, "diff", "--no-color", base_head, "--"])
         return DiffCapture(changed_files=changed, diff_text=diff_text)
 
     # -- gated write operations ---------------------------------------------
 
+    WORKER_IDENTITY_NAME = "Assistant Worker"
+    WORKER_IDENTITY_EMAIL = "worker@local"
+
     def commit(self, worktree: str, message: str, *, authorized: bool) -> str:
+        """Stage everything and commit as the worker identity (BUILD_SPEC §11).
+
+        The identity is set per command with ``-c`` so neither global nor repo git
+        config is ever modified. Hooks and signing are disabled for determinism. Only
+        reachable when the orchestrator holds a granted ``git_commit`` capability.
+        """
         if not authorized:
             raise GitError(["commit"], 1, "commit requires a granted git_commit capability")
-        self._run(["-C", worktree, "commit", "-m", message], authorized=True)
+        self.stage_all(worktree)
+        self._run(
+            [
+                "-C",
+                worktree,
+                "-c",
+                f"user.name={self.WORKER_IDENTITY_NAME}",
+                "-c",
+                f"user.email={self.WORKER_IDENTITY_EMAIL}",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--quiet",
+                "--no-verify",
+                "-m",
+                message,
+            ],
+            authorized=True,
+        )
         return self.rev_parse_head(worktree)
 
     def push(self, worktree: str, remote: str, branch: str, *, authorized: bool) -> None:

@@ -8,6 +8,10 @@ struct TasksView: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.scenePhase) private var scenePhase
     @State private var filter: TaskState?
+    @State private var path: [String] = []
+    @State private var showComposer = false
+    /// Set by the composer on a confirmed create; pushed onto `path` once the sheet is gone.
+    @State private var createdTaskId: String?
 
     private static let refreshInterval: Duration = .seconds(10)
 
@@ -17,16 +21,29 @@ struct TasksView: View {
     }
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $path) {
             List {
                 ForEach(filtered) { task in
                     NavigationLink(value: task.id) { TaskRow(task: task) }
                 }
             }
-            .overlay { if filtered.isEmpty { ContentUnavailableView("No tasks", systemImage: "tray") } }
+            .overlay {
+                if filtered.isEmpty {
+                    ContentUnavailableView("No tasks", systemImage: "tray",
+                                           description: Text("Tap + to send a coding task to your PC."))
+                }
+            }
             .navigationTitle("Tasks")
             .navigationDestination(for: String.self) { TaskDetailView(taskId: $0) }
+            .sheet(isPresented: $showComposer, onDismiss: {
+                if let id = createdTaskId { createdTaskId = nil; path.append(id) }
+            }) {
+                NewTaskView { createdTaskId = $0 }.environmentObject(model)
+            }
             .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button { showComposer = true } label: { Label("New task", systemImage: "plus") }
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Menu {
                         Button("All") { filter = nil }

@@ -51,6 +51,10 @@ class Settings(BaseSettings):
     queued_ttl_seconds: int = 86400
     runtime_grace_seconds: int = 120
 
+    # Upper bound for one artifact upload (POST /v1/tasks/{id}/artifacts), bytes.
+    # Larger bodies are rejected with 413 before anything is stored.
+    artifact_max_bytes: int = 5_242_880
+
     # DEV ONLY: exposes POST /v1/auth/dev/bootstrap (mints credentials with no
     # pairing). Off by default; the operator CLI (python -m app.cli) is the
     # supported first-run path.

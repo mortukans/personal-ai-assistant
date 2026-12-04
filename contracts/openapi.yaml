@@ -220,6 +220,40 @@ paths:
       parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
       requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/CodingResult" } } } }
       responses: { "200": { description: Recorded, content: { application/json: { schema: { $ref: "#/components/schemas/TaskDetail" } } } } }
+  /v1/tasks/{id}/artifacts:
+    get:
+      tags: [tasks]
+      summary: List a task's artifacts (the diff, command logs) — owner-scoped
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { type: array, items: { $ref: "#/components/schemas/ArtifactMeta" } } } } }
+    post:
+      tags: [tasks]
+      summary: Upload an artifact's raw bytes (worker token). Kind and name are query params.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - { name: kind, in: query, required: true, schema: { type: string, enum: [diff, log] } }
+        - { name: name, in: query, required: false, schema: { type: string }, description: "e.g. unit-tests.log; defaults to patch.diff / <kind>.txt" }
+      requestBody:
+        required: true
+        content:
+          text/x-diff: { schema: { type: string } }
+          text/plain: { schema: { type: string } }
+          application/octet-stream: { schema: { type: string, format: binary } }
+      responses:
+        "201": { description: Stored (content-addressed; re-uploading identical bytes returns the same artifact), content: { application/json: { schema: { $ref: "#/components/schemas/ArtifactMeta" } } } }
+        "413": { description: Larger than the cap (ARTIFACT_MAX_BYTES, default 5 MB); code payload_too_large, content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "422": { $ref: "#/components/responses/Validation" }
+  /v1/tasks/{id}/artifacts/{artifact_id}:
+    get:
+      tags: [tasks]
+      summary: Download an artifact's bytes (owner-scoped)
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - { name: artifact_id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Bytes, content: { text/x-diff: { schema: { type: string } }, text/plain: { schema: { type: string } } } }
+        "404": { $ref: "#/components/responses/NotFound" }
   /v1/tasks/{id}/cancel:
     post:
       tags: [tasks]
@@ -393,6 +427,8 @@ components:
         worker_id: { type: string, nullable: true }
         instruction: { type: string }
         requested_capabilities: { type: array, items: { $ref: "#/components/schemas/Capability" } }
+        max_runtime_seconds: { type: integer, description: "As submitted (or the default), so clients can retry faithfully." }
+        requires_review: { type: boolean }
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
     TaskDetail:
@@ -404,6 +440,7 @@ components:
             result: { $ref: "#/components/schemas/CodingResult" }
             pending_approval: { $ref: "#/components/schemas/Approval" }
             branch: { type: string, nullable: true }
+            artifacts: { type: array, items: { $ref: "#/components/schemas/ArtifactMeta" }, description: "Metadata for the task's uploaded artifacts (diff, logs)." }
     ClaimedTask:
       allOf:
         - $ref: "#/components/schemas/Task"
@@ -443,10 +480,21 @@ components:
         files_changed: { type: array, items: { type: string } }
         test_results: { type: array, items: { type: object, properties: { command_id: { type: string }, passed: { type: integer }, failed: { type: integer }, exit_code: { type: integer } } } }
         review_required: { type: boolean }
-        artifacts: { type: array, items: { type: string } }
-        commit_created: { type: boolean }
+        artifacts: { type: array, items: { type: string }, description: "Artifact ids returned by POST /v1/tasks/{id}/artifacts (the diff first, then logs). Never placeholders." }
+        commit_created: { type: boolean, description: "True only if the worker committed on the per-attempt branch (requires the git_commit capability)." }
         pushed: { type: boolean }
         error: { type: string, nullable: true }
+    ArtifactMeta:
+      type: object
+      required: [id, task_id, kind, name, size, created_at]
+      properties:
+        id: { type: string }
+        task_id: { type: string }
+        kind: { type: string, enum: [diff, log, result] }
+        name: { type: string }
+        size: { type: integer, description: bytes }
+        content_hash: { type: string, description: sha256 hex }
+        created_at: { type: string, format: date-time }
     Approval:
       type: object
       properties:

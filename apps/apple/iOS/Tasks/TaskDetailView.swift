@@ -7,6 +7,8 @@ struct TaskDetailView: View {
     @EnvironmentObject private var model: AppModel
     let taskId: String
     @State private var showDiff = false
+    /// Honest outcome of the last Retry tap (a retry is a NEW task; we say which, or why not).
+    @State private var retryMessage: String?
 
     private var detail: TaskDetail? { model.taskStore.detailByID[taskId] }
     private var task: AssistantTask? { detail?.task ?? model.taskStore.tasks.first { $0.id == taskId } }
@@ -36,7 +38,15 @@ struct TaskDetailView: View {
             }
 
             if let result = model.taskStore.verifiedOutcome(for: taskId) {
-                Section("Verified result") { ResultSummary(result: result) { showDiff = true } }
+                Section("Verified result") {
+                    ResultSummary(result: result, artifactCount: detail?.artifacts.count ?? 0) { showDiff = true }
+                }
+            } else if let result = detail?.result {
+                // A result that is not a verified success (failed/canceled, or a status mismatch):
+                // show the evidence — error, tests, diff/logs — without a green badge.
+                Section("Result: \(result.status.rawValue)") {
+                    ResultSummary(result: result, artifactCount: detail?.artifacts.count ?? 0) { showDiff = true }
+                }
             } else if task?.state == .completed {
                 // Server said completed but we don't have a verified result object yet — be honest.
                 Section { Label("Finishing up — verifying result…", systemImage: "hourglass")
@@ -66,9 +76,14 @@ struct TaskDetailView: View {
             }
         }
         .sheet(isPresented: $showDiff) {
-            if let result = model.taskStore.verifiedOutcome(for: taskId) {
-                DiffReviewView(result: result)
+            if let detail, let result = detail.result {
+                DiffReviewView(detail: detail, result: result).environmentObject(model)
             }
+        }
+        .alert("Retry", isPresented: Binding(get: { retryMessage != nil }, set: { if !$0 { retryMessage = nil } })) {
+            Button("OK") { retryMessage = nil }
+        } message: {
+            Text(retryMessage ?? "")
         }
         .task {
             await model.taskStore.loadDetail(taskId)
@@ -98,19 +113,39 @@ struct TaskDetailView: View {
     }
 
     private func retry(_ task: AssistantTask) async {
-        // A retry is a NEW task with a fresh idempotency key — never a silent re-run of a side effect.
-        let create = TaskCreate(taskType: task.taskType, instruction: task.instruction,
-                                requestedCapabilities: task.requestedCapabilities)
-        _ = await model.taskStore.submit(create)
+        // A retry is a NEW task with a fresh idempotency key (`TaskCreate` mints one) — never a
+        // silent re-run of a side effect. It keeps the original context: project, worker,
+        // capabilities, runtime cap and review flag (BUILD_SPEC §11). The cap/review flag fall back
+        // to the contract defaults when the detail doesn't carry them (see `TaskDetail`).
+        let create = TaskCreate(projectId: task.projectId,
+                                workerId: task.workerId,
+                                taskType: task.taskType,
+                                instruction: task.instruction,
+                                requestedCapabilities: task.requestedCapabilities,
+                                maxRuntimeSeconds: detail?.maxRuntimeSeconds ?? 1800,
+                                requiresReview: detail?.requiresReview ?? true)
+        let outcome = await model.taskStore.submit(create)
+        switch outcome {
+        case .submitted(let id):
+            retryMessage = "Submitted as a new task (\(id)). Find it at the top of Tasks."
+        default:
+            retryMessage = outcome.userMessage
+        }
     }
 }
 
 private struct ResultSummary: View {
     let result: CodingResult
+    /// Number of uploaded artifacts (diff + logs) per the task detail; shown on the review button.
+    let artifactCount: Int
     let onReviewDiff: () -> Void
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             if let s = result.summary { Text(s) }
+            if let err = result.error, !err.isEmpty {
+                Label(err, systemImage: "exclamationmark.triangle")
+                    .font(.caption).foregroundStyle(.red)
+            }
             if let tests = result.testResults, !tests.isEmpty {
                 ForEach(tests, id: \.commandId) { t in
                     Label("\(t.commandId): \(t.passed ?? 0) passed, \(t.failed ?? 0) failed (exit \(t.exitCode))",
@@ -128,10 +163,13 @@ private struct ResultSummary: View {
             }
             .font(.caption).foregroundStyle(.secondary)
 
-            if result.diffArtifactRef != nil {
-                Button { onReviewDiff() } label: { Label("Review diff", systemImage: "doc.on.doc") }
-                    .buttonStyle(.bordered)
+            // Always offered when there is a result: the review screen states plainly when no
+            // diff was uploaded instead of this button silently disappearing (BUILD_SPEC §11).
+            Button { onReviewDiff() } label: {
+                Label(artifactCount > 0 ? "Review diff & logs (\(artifactCount))" : "Review diff & logs",
+                      systemImage: "doc.on.doc")
             }
+            .buttonStyle(.bordered)
         }
     }
 }

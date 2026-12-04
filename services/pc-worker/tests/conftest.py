@@ -74,15 +74,17 @@ def build_settings(repo: RepoInfo, commands: dict[str, list[str]] | None = None)
         project_commands={repo.path_key: dict(commands or {})},
         poll_timeout_seconds=1,
         heartbeat_seconds=1,
+        # Never spool into the real var/spool from tests.
+        spool_dir=str(repo.root.parent / "spool"),
     )
 
 
-def make_backend_client(backend: FakeBackend) -> BackendClient:
+def make_backend_client(backend: FakeBackend, *, max_retries: int = 4) -> BackendClient:
     return BackendClient(
         "http://backend.test",
         "worker-token",
         poll_timeout_seconds=1,
-        max_retries=4,
+        max_retries=max_retries,
         client=make_client(backend),
     )
 
@@ -92,9 +94,11 @@ def build_executor(
     backend: FakeBackend,
     commands: dict[str, list[str]] | None = None,
     adapter_factory=None,
+    *,
+    max_retries: int = 4,
 ) -> JobExecutor:
     settings = build_settings(repo, commands)
-    client = make_backend_client(backend)
+    client = make_backend_client(backend, max_retries=max_retries)
     return JobExecutor(
         settings=settings,
         client=client,

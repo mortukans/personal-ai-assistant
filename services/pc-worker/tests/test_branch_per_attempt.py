@@ -37,15 +37,19 @@ async def test_second_attempt_of_same_task_prepares_and_completes(git_repo: Repo
     first = await executor.execute(ClaimedTask.model_validate(backend._claimed(task_id)))
     assert first.status is ResultStatus.COMPLETED
     assert first.branch == "ai/task-retry1-a1"
-    # A completed attempt keeps its branch (edits survive until Phase 3 uploads them).
-    assert "ai/task-retry1-a1" in _branches(repo)
+    # edit_branch only (BUILD_SPEC §11): the edits are retained as the uploaded patch,
+    # the per-attempt branch is deleted after upload, and no commit was created.
+    assert "ai/task-retry1-a1" not in _branches(repo)
+    assert first.commit_created is False
+    assert backend.artifacts_of_kind(task_id, "diff")
 
     # Backend re-queues the same task id as attempt 2 (e.g. after a lost lease).
     backend.tasks[task_id]["attempt"] = 2
     second = await executor.execute(ClaimedTask.model_validate(backend._claimed(task_id)))
     assert second.status is ResultStatus.COMPLETED
     assert second.branch == "ai/task-retry1-a2"
-    assert {"ai/task-retry1-a1", "ai/task-retry1-a2"} <= _branches(repo)
+    assert _branches(repo) == {"master"}
+    assert GitOps().is_clean(repo)
     # Two distinct idempotency keys: one per attempt.
     assert len(backend.results) == 2
 
@@ -92,6 +96,7 @@ async def test_prepare_failure_is_submitted_as_failed(git_repo: RepoInfo) -> Non
         workspace_roots=[str(git_repo.root)],
         projects={"p-plain": str(not_a_repo)},
         project_commands={"p-plain": {"unit-tests": SUCCESS_CMD}},
+        spool_dir=str(git_repo.root.parent / "spool"),
     )
     backend = FakeBackend()
     task_id = backend.add_task(

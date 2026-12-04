@@ -15,6 +15,14 @@ from pydantic import BaseModel, Field
 
 _TRUE = {"1", "true", "yes", "on"}
 
+# services/pc-worker/ — the directory holding pyproject.toml / .env.
+WORKER_DIR = Path(__file__).resolve().parent.parent
+
+
+def default_spool_dir() -> Path:
+    """``var/spool`` under the worker directory (gitignored via ``var/``)."""
+    return WORKER_DIR / "var" / "spool"
+
 
 def load_dotenv(path: str | os.PathLike[str]) -> dict[str, str]:
     """Minimal ``.env`` parser (no external dependency).
@@ -61,6 +69,10 @@ class Settings(BaseModel):
     project_commands: dict[str, dict[str, list[str]]] = Field(default_factory=dict)
 
     killswitch_file: str = ""
+
+    # Where results that could not be delivered (POST …/result failed after retries)
+    # are spooled until the next loop iteration re-submits them (BUILD_SPEC §11).
+    spool_dir: str = Field(default_factory=lambda: str(default_spool_dir()))
 
     # Mock adapter mode: auto = pick from instruction keywords; otherwise force one mode
     # and ignore the instruction entirely.
@@ -171,6 +183,7 @@ def load_settings(
         projects=_parse_projects(get("WORKER_PROJECTS")),
         project_commands=_parse_project_commands(get("WORKER_PROJECT_COMMANDS")),
         killswitch_file=get("WORKER_KILLSWITCH_FILE"),
+        spool_dir=get("WORKER_SPOOL_DIR") or str(default_spool_dir()),
         mock_mode=_parse_mock_mode(get("WORKER_MOCK_MODE", "auto")),
         poll_timeout_seconds=get_int("WORKER_POLL_TIMEOUT_SECONDS", 25),
         idle_pause_seconds=get_float("WORKER_IDLE_PAUSE_SECONDS", 1.0),

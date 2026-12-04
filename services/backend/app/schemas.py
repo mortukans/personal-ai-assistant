@@ -138,6 +138,9 @@ class TaskOut(BaseModel):
     worker_id: str | None = None
     instruction: str = ""
     requested_capabilities: list[str] = Field(default_factory=list)
+    # Echoed so clients can retry a task faithfully (BUILD_SPEC §11).
+    max_runtime_seconds: int = 1800
+    requires_review: bool = True
     created_at: str
     updated_at: str
 
@@ -176,12 +179,28 @@ class ApprovalOut(BaseModel):
     decided_at: str | None = None
 
 
+ArtifactKind = Literal["diff", "log"]
+
+
+class ArtifactMeta(BaseModel):
+    """Metadata for an uploaded artifact; the bytes come from the download route."""
+
+    id: str
+    task_id: str
+    kind: str
+    name: str
+    size: int
+    content_hash: str | None = None
+    created_at: str
+
+
 class TaskDetail(TaskOut):
     latest_sequence: int = 0
     granted_capabilities: list[str] = Field(default_factory=list)
     result: CodingResult | None = None
     pending_approval: ApprovalOut | None = None
     branch: str | None = None
+    artifacts: list[ArtifactMeta] = Field(default_factory=list)
 
 
 class ClaimedTask(TaskOut):

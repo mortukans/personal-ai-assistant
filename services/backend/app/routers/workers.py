@@ -139,8 +139,7 @@ def _claim_once(worker_id: str, settings: Settings) -> ClaimedTask | None:
             attempt=outcome.lease.attempt,
             granted_capabilities=outcome.granted,
             path_key=outcome.path_key,
-            max_runtime_seconds=task.max_runtime_seconds or service.DEFAULT_MAX_RUNTIME_SECONDS,
-            requires_review=bool(task.requires_review if task.requires_review is not None else 1),
+            # max_runtime_seconds / requires_review come from task_out() (echoed on every Task).
         )
         session.commit()
         return claimed

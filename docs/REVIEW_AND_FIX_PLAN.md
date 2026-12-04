@@ -12,7 +12,8 @@ The MVP being targeted (from the blueprint): pair the phone and watch → speak 
 
 - **Phase 1 — done** (2026-12-04, branch `review/mvp-fix-plan`): URL entry before pairing (iOS + watch), `app.cli pair-code`, Pair-another-device / Pair-a-PC, `worker.pair`, lowercase codes, dev routes off, Tailscale-HTTPS path documented in `docs/FIRST_RUN.md`.
 - **Phase 2 — done** (same): result-only finalization, state-machine edges, scheduler, SSE tail, approvals list, atomic claim/ownership/sequence, `ClaimedTask` fields, long-poll, idempotency, worker stop states/kill switch/heartbeat cancel, per-attempt branches, process-tree kill. Verified: backend 56, worker 62, e2e 20/20 with a live crash-recovery drill.
-- Phases 3–6 — not started.
+- **Phase 3 — done** (same day): artifact upload/list/download (5 MB cap, owner-scoped, `nosniff`), `TaskDetail.artifacts`; the worker uploads the real patch (untracked files included) and a log per command, reports real ids, commits on the per-attempt branch only when `git_commit` is granted (evidence-based `commit_created`), deletes the branch otherwise, and spools results the backend couldn't accept; iOS gets a New-task composer, Add project, a context-preserving Retry (Task now echoes `max_runtime_seconds`/`requires_review`), and a real diff/log viewer. Verified: backend 67, worker 78, e2e 26/26.
+- Phases 4–6 — not started.
 
 ## What blocks real use (P0)
 

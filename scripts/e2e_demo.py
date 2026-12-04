@@ -14,6 +14,8 @@ Checks (all offline, no credentials):
   H  the user's max_runtime_seconds reaches the worker and is enforced
   I  crash recovery (JOB-02, live): kill the worker mid-task, the scheduler re-queues it,
      a restarted worker completes attempt 2
+  J  real artifacts: the diff and command logs are uploaded, listed, downloadable (Phase 3)
+  L  edit retention: git_commit granted -> branch-local commit kept; otherwise branch deleted
 
 Run from the repo root:  python scripts/e2e_demo.py      (exit 0 = all checks passed)
 """
@@ -237,6 +239,26 @@ def main() -> int:
         check("F: SSE stayed open and delivered the lifecycle to completion",
               "task.claimed" in seen and seen[-1] == "task.completed", " -> ".join(seen))
 
+        # --- J: real artifacts (Phase 3) ----------------------------------------
+        print("6b. The diff and logs reach the phone as real artifacts")
+        ar = api.get(f"{BASE}/v1/tasks/{task_id}/artifacts")
+        arts = ar.json() if ar.status_code == 200 and isinstance(ar.json(), list) else []
+        kinds = {a.get("kind") for a in arts}
+        diff_meta = next((a for a in arts if a.get("kind") == "diff"), None)
+        patch = ""
+        if diff_meta:
+            dr = api.get(f"{BASE}/v1/tasks/{task_id}/artifacts/{diff_meta['id']}")
+            patch = dr.text if dr.status_code == 200 else ""
+        ids = res.get("artifacts") or []
+        check("J1: artifacts listed with a diff and a log", "diff" in kinds and "log" in kinds, f"kinds={sorted(kinds)}")
+        check("J2: result.artifacts are the real ids (no placeholders)",
+              bool(ids) and diff_meta is not None and diff_meta["id"] in ids
+              and not any(str(i).startswith("diff-ref") for i in ids), f"artifacts={ids}")
+        check("J3: downloaded diff contains the worker's edit",
+              "AI_TASK_NOTES.md" in patch and "+# AI task" in patch, f"bytes={len(patch)}")
+        check("J4: TaskDetail.artifacts matches the artifact list",
+              {a["id"] for a in (get_detail(api, task_id).get("artifacts") or [])} == {a["id"] for a in arts} and bool(arts))
+
         # --- B: idempotency (JOB-01) ------------------------------------------
         print("7. Resubmit same client_request_id (idempotency)")
         dup = submit("Add a short note and run the unit tests.", crid=crid)
@@ -280,6 +302,27 @@ def main() -> int:
         check("H: hanging task canceled by the 3s cap (not the 1800s default)",
               dh.get("state") in ("canceled", "expired") and elapsed < 35,
               f"state={dh.get('state')} elapsed={elapsed:.1f}s")
+
+        # --- L: git_commit granted -> branch-local commit (Phase 3 edit retention) --
+        print("11b. With git_commit granted the worker commits on the per-attempt branch")
+        tl = api.post(f"{BASE}/v1/tasks", json={
+            "client_request_id": str(uuid.uuid4()), "project_id": project_id, "worker_id": worker_id,
+            "task_type": "coding.request", "instruction": "Add a note and keep it on the branch.",
+            "requested_capabilities": caps + ["git_commit"], "max_runtime_seconds": 60, "requires_review": True,
+        }).json()
+        dl = poll_terminal(api, tl["id"])
+        rl = dl.get("result") or {}
+        branch_name = f"ai/task-{tl['id']}-a1"
+        branches = subprocess.run(["git", "branch", "--list", branch_name], cwd=DEMO_REPO,
+                                  capture_output=True, text=True).stdout
+        check("L: commit_created true, branch kept, still not pushed",
+              dl.get("state") == "completed" and rl.get("commit_created") is True
+              and rl.get("pushed") is False and branch_name in branches,
+              f"state={dl.get('state')} commit_created={rl.get('commit_created')} branches={branches.strip()!r}")
+        # and without git_commit (task A) the per-attempt branch must be gone
+        gone = subprocess.run(["git", "branch", "--list", f"ai/task-{task_id}-a1"], cwd=DEMO_REPO,
+                              capture_output=True, text=True).stdout.strip()
+        check("L2: without git_commit the per-attempt branch is deleted after upload", gone == "", f"left={gone!r}")
 
         # --- I: crash recovery drill (JOB-02, live) -----------------------------
         print("12. Kill the worker mid-task; scheduler re-queues; restarted worker finishes attempt 2")

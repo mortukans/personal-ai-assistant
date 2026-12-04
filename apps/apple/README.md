@@ -29,7 +29,8 @@ apps/apple/
 │  │  ├─ Models/
 │  │  │  ├─ Enums.swift           ← TaskState, TaskType, Capability, RiskClass, EventType, ApprovalDecision
 │  │  │  ├─ JSONValue.swift       ← type-erased JSON for event payloads
-│  │  │  ├─ Task.swift            ← AssistantTask, TaskCreate, TaskDetail
+│  │  │  ├─ Task.swift            ← AssistantTask, TaskCreate, TaskDetail (+ artifacts, diffArtifact)
+│  │  │  ├─ Artifact.swift        ← ArtifactMeta (diff / log metadata; kind with unknown escape)
 │  │  │  ├─ Event.swift           ← Event, EventCreate
 │  │  │  ├─ CodingResult.swift    ├─ Approval.swift  ├─ Device.swift  ├─ Worker.swift
 │  │  │  ├─ Project.swift  ├─ Conversation.swift  └─ Auth.swift (TokenPair, Me, pairing, Health, Transcription)
@@ -57,9 +58,9 @@ apps/apple/
 │  ├─ Connectivity/PhoneConnectivity.swift
 │  ├─ Home/HomeView.swift
 │  ├─ Assistant/ (AssistantView, ChatViewModel)
-│  ├─ Tasks/ (TasksView, TaskDetailView, StatusTimelineView)
-│  ├─ Diff/DiffReviewView.swift
-│  ├─ Projects/ProjectsView.swift
+│  ├─ Tasks/ (TasksView, NewTaskView [composer], TaskDetailView, StatusTimelineView)
+│  ├─ Diff/DiffReviewView.swift      (fetches + renders the uploaded patch and command logs)
+│  ├─ Projects/ (ProjectsView, AddProjectView)
 │  ├─ Connections/ (ConnectionsView, PairingCodeViews [Pair another device / Pair a PC])
 │  ├─ Settings/SettingsView.swift   (+ DiagnosticsView; backend URL applies live)
 │  ├─ Onboarding/OnboardingView.swift (backend URL → pairing code; device-key seam)
@@ -148,6 +149,28 @@ long-lived SSE stream and reconnects from its event cursor until the task is ter
 pending approvals from `GET /v1/approvals?status=pending` without opening a task, and the watch
 polls every ~10 s while active.
 
+### Running a coding task from the phone (Phase 3)
+
+1. **Add a project.** Projects → **+** → display name, the PC it runs on (worker picker shows
+   online/offline), and a logical `path_key`. The phone never sends a filesystem path: on the PC,
+   map the key in `services/pc-worker/.env`, e.g.
+   `WORKER_PROJECTS={"backend": "C:\\repos\\backend"}`. A task whose key the worker can't map
+   fails instead of guessing.
+2. **New task.** Tasks → **+** (or Home → **New task**) → instruction, project (the worker is the
+   project's), capability toggles (defaults `read_repo`, `edit_branch`, `run_tests`; `git_commit` /
+   `git_push` are marked as needing approval), runtime cap (10/30/60 min) and "require my review"
+   (on by default). Create → `POST /v1/tasks` with a fresh `client_request_id`; the detail opens
+   only after the server confirms. Offline/transport errors are shown as "nothing was submitted".
+3. **Review the evidence.** Once a result exists, the task detail offers **Review diff & logs**: the
+   file-level summary and test evidence from the verified result, plus the worker's uploaded
+   artifacts (`GET /v1/tasks/{id}/artifacts`). The `kind == diff` artifact is fetched as text and
+   rendered monospaced with `+`/`-` tinting and dimmed headers (capped at 4000 lines with a
+   "truncated" note); each `log` artifact opens the same way. If the worker uploaded no diff the
+   screen says "No diff was uploaded for this task" — the button is never hidden.
+4. **Retry** on a failed/canceled/expired task creates a **new** task with the same project,
+   worker, capabilities, runtime cap and review flag and a fresh idempotency key, and tells you
+   its id (or why nothing was submitted).
+
 ### Build & test
 - Open the project in Xcode on a Mac; select the iOS or Watch scheme and Run.
 - Unit tests: `cd apps/apple/AssistantKit && swift test` (runs on the Mac host, no simulator), or run
@@ -196,8 +219,8 @@ polls every ~10 s while active.
 
 | Area | Test file | IDs / invariants |
 |---|---|---|
-| Model Codable vs. contract fixtures | `ModelCodableTests` | enum raw values, capability→risk map, approval deny-on-expiry, unknown-event tolerance |
-| APIClient request building + 401 refresh | `APIClientTests` | **AUTH-02**; path/method/headers/body; query & event cursor; 409 conflict (**APR-01/02** surface); multipart upload shape |
+| Model Codable vs. contract fixtures | `ModelCodableTests` | enum raw values, capability→risk map, approval deny-on-expiry, unknown-event tolerance, `TaskDetail.artifacts` (default empty; diff found by `kind`; unknown kinds tolerated) |
+| APIClient request building + 401 refresh | `APIClientTests` | **AUTH-02**; path/method/headers/body; query & event cursor; 409 conflict (**APR-01/02** surface); multipart upload shape; artifact list + raw-text fetch (UTF-8 with replacement, 404 → `.notFound`) |
 | View-model state transitions | `TaskStoreStateTests` | drafted→submitted→executing→succeeded/failed; **no false success**; lossless event merge; **WATCH-02** offline keeps draft |
 | Voice fallback | `VoiceFallbackTests` | **VOICE-01** (granted/undetermined/denied/disabled/no-hardware) |
 | Submission honesty | `SubmissionPolicyTests` | **WATCH-02** at policy level |
@@ -247,9 +270,13 @@ polls every ~10 s while active.
   foreground path. The foreground push-to-talk flow awaits the transcript inline and is complete.
 - **Mic plist placement** — if watch recording is silent, check `NSMicrophoneUsageDescription` is on
   the **watch** target and the grant was given on the watch.
-- **Diff artifact fetch** (`DiffReviewView`) — the contract exposes `diff-ref:` blob refs but no
-  fetch endpoint yet; the file-level summary shown is what the contract guarantees. Wire the patch
-  fetch when an endpoint exists.
+- **Retry cap/review flag** (`TaskDetail.maxRuntimeSeconds` / `requiresReview`) — decoded when
+  present, but the openapi `TaskDetail` and the backend do not return them today (only
+  `ClaimedTask` does), so Retry falls back to the contract defaults (1800 s / review on). Add the
+  two fields to `TaskDetail` server-side to make Retry fully faithful.
+- **Diff rendering on device** (`DiffReviewView`) — the renderer is a lazy `List` of one `Text` per
+  line (4000-line cap); confirm scrolling stays smooth on a large patch and that the per-row
+  `listRowBackground` tint applies on iOS 17.
 - **Providers / export / delete** (`ConnectionsView`, `SettingsView`) — phase-3 integration connect
   and data export/delete have no contract endpoints yet; buttons are present and disabled/stubbed.
 - **Watch auto-install** alongside the iOS app is "expected, verify on device" — not promised.

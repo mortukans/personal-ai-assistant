@@ -148,6 +148,52 @@ final class APIClientTests: XCTestCase {
         XCTAssertEqual(req.value(forHTTPHeaderField: "Authorization"), "Bearer AT")
     }
 
+    func testArtifactsListRequestAndDecode() async throws {
+        let store = InMemoryTokenStore(TokenPair(deviceId: "d1", accessToken: "AT", refreshToken: "RT", expiresIn: 3600))
+        let stub = StubTransport()
+        let (client, _) = makeClient(store: store, transport: stub)
+        stub.enqueue(status: 200, json: #"[{"id":"art-1","task_id":"t-7","kind":"diff","name":"patch.diff","size":42,"content_hash":"deadbeef","created_at":"2026-12-04T10:00:00Z"}]"#)
+        let list = try await client.artifacts(taskId: "t-7")
+        XCTAssertEqual(list.map(\.id), ["art-1"])
+        XCTAssertEqual(list.first?.kind, .diff)
+        XCTAssertEqual(list.first?.size, 42)
+        let req = try XCTUnwrap(stub.lastRequest)
+        XCTAssertEqual(req.httpMethod, "GET")
+        XCTAssertEqual(req.url?.path, "/v1/tasks/t-7/artifacts")
+        XCTAssertEqual(req.value(forHTTPHeaderField: "Authorization"), "Bearer AT")
+    }
+
+    func testArtifactTextFetchesRawBytesAsUTF8WithReplacement() async throws {
+        let store = InMemoryTokenStore(TokenPair(deviceId: "d1", accessToken: "AT", refreshToken: "RT", expiresIn: 3600))
+        let stub = StubTransport()
+        let (client, _) = makeClient(store: store, transport: stub)
+        // A valid patch line followed by an invalid UTF-8 byte: must not throw, must substitute U+FFFD.
+        var bytes = Data("+added line\n".utf8)
+        bytes.append(contentsOf: [0xFF])
+        stub.enqueue(status: 200, data: bytes)
+        let text = try await client.artifactText(taskId: "t-7", artifactId: "art-1")
+        XCTAssertTrue(text.hasPrefix("+added line\n"))
+        XCTAssertTrue(text.contains("\u{FFFD}"))
+        let req = try XCTUnwrap(stub.lastRequest)
+        XCTAssertEqual(req.httpMethod, "GET")
+        XCTAssertEqual(req.url?.path, "/v1/tasks/t-7/artifacts/art-1")
+        XCTAssertEqual(req.value(forHTTPHeaderField: "Authorization"), "Bearer AT")
+        XCTAssertNil(req.httpBody)
+    }
+
+    func testArtifactTextNotFoundMapsToNotFound() async throws {
+        let store = InMemoryTokenStore(TokenPair(deviceId: "d1", accessToken: "AT", refreshToken: "RT", expiresIn: 3600))
+        let stub = StubTransport()
+        let (client, _) = makeClient(store: store, transport: stub)
+        stub.enqueue(status: 404, json: #"{"error":{"code":"not_found","message":"no such artifact"}}"#)
+        do {
+            _ = try await client.artifactText(taskId: "t-7", artifactId: "missing")
+            XCTFail("expected notFound")
+        } catch let error as APIError {
+            XCTAssertEqual(error, .notFound)
+        }
+    }
+
     func testMultipartTranscriptionRequestShape() async throws {
         let store = InMemoryTokenStore(TokenPair(deviceId: "d1", accessToken: "AT", refreshToken: "RT", expiresIn: 3600))
         let stub = StubTransport()

@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-import uuid
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -20,7 +20,9 @@ from worker.adapters.base import CodingAgent
 from worker.adapters.mock import detect_mode
 from worker.client import BackendClient, BackendError
 from worker.config import Settings, load_settings
-from worker.execution.workspace import WorkspaceManager
+from worker.execution.git_ops import DiffCapture, GitError
+from worker.execution.runner import RunResult
+from worker.execution.workspace import Workspace, WorkspaceError, WorkspaceManager
 from worker.models import (
     Approval,
     Capability,
@@ -34,8 +36,11 @@ from worker.models import (
     WorkerEvent,
 )
 from worker.security.killswitch import KillSwitch
+from worker.spool import ResultSpool, resubmit_spooled
 
 log = logging.getLogger("pc_worker")
+
+DIFF_ARTIFACT_NAME = "patch.diff"
 
 # Task states that mean "stop running this job" (BUILD_SPEC §10): the backend has
 # canceled it, expired it, or marked it failed (e.g. an approval was rejected).
@@ -78,6 +83,31 @@ def _capabilities(names: list[str]) -> frozenset[Capability]:
     return frozenset(out)
 
 
+def _idempotency_key(task_id: str, attempt: int) -> str:
+    return f"result-{task_id}-{attempt}"
+
+
+def _join_notes(error: str | None, notes: list[str]) -> str | None:
+    parts = [p for p in [error, *notes] if p]
+    return "; ".join(parts) if parts else None
+
+
+def format_command_log(run: RunResult) -> bytes:
+    """The log artifact for one allowlisted command: a short header + captured output."""
+    flags = []
+    if run.timed_out:
+        flags.append("timed out")
+    if run.canceled:
+        flags.append("canceled")
+    header = [
+        f"$ {' '.join(run.argv)}",
+        f"# command_id={run.command_id} exit_code={run.exit_code} "
+        f"duration={run.duration_seconds:.1f}s" + (f" ({', '.join(flags)})" if flags else ""),
+        "",
+    ]
+    return ("\n".join(header) + run.output).encode("utf-8", errors="replace")
+
+
 @dataclass(slots=True)
 class JobExecutor:
     """Runs a single claimed task to a verified result."""
@@ -88,8 +118,13 @@ class JobExecutor:
     adapter_factory: Callable[[], CodingAgent] | None = None
     cancel_poll_seconds: float = 2.0
     killswitch: KillSwitch | None = None
+    spool: ResultSpool | None = None
     # Set by the run loop (e.g. heartbeat failures) to stop whatever job is running.
     _external_cancel_reason: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.spool is None:
+            self.spool = ResultSpool(self.settings.spool_dir)
 
     def request_cancel(self, reason: str) -> None:
         """Ask the currently running job (if any) to stop; picked up by the poller."""
@@ -147,7 +182,7 @@ class JobExecutor:
         ``POST …/result`` so the backend never waits on a job that died silently.
         """
         self._external_cancel_reason = None
-        idem = f"result-{claimed.id}-{claimed.attempt}"
+        idem = _idempotency_key(claimed.id, claimed.attempt)
 
         async def emit(event: WorkerEvent) -> None:
             with contextlib.suppress(BackendError):
@@ -178,7 +213,7 @@ class JobExecutor:
                 error=f"workspace preparation failed: {exc}",
             )
             await emit(WorkerEvent(EventType.FAILED, {"error": failed.error}))
-            await self.client.submit_result(claimed.id, failed, idempotency_key=idem)
+            await self.submit_or_spool(claimed, failed, idem)
             return failed
 
         adapter = self._make_adapter()
@@ -218,13 +253,110 @@ class JobExecutor:
                 with contextlib.suppress(asyncio.CancelledError):
                     await poller
 
-            result = self._verify(claimed, workspace, policy, proposal, adapter_error)
-            await self._emit_terminal(emit, workspace, result)
-            await self.client.submit_result(claimed.id, result, idempotency_key=idem)
+            diff = workspace.capture_diff()
+            result = self._verify(claimed, workspace, policy, proposal, adapter_error, diff)
+            # Edit retention (BUILD_SPEC §11): commit on the branch only with git_commit.
+            notes = self._retain_edits(claimed, workspace, granted, result)
+            # Evidence reaches the phone BEFORE the result that references it.
+            diff_artifact_id, upload_notes = await self._upload_artifacts(
+                claimed.id, workspace, diff, result
+            )
+            result.error = _join_notes(result.error, [*notes, *upload_notes])
+            await self._emit_terminal(emit, result, diff_artifact_id)
+            await self.submit_or_spool(claimed, result, idem)
             return result
         finally:
-            keep = result is not None and result.status is ResultStatus.COMPLETED
+            # The branch survives only when a worker-identity commit exists on it; the
+            # edits of every other attempt live on as the uploaded patch artifact.
+            keep = result is not None and result.commit_created
             self.workspace_manager.cleanup(workspace, keep_branch=keep)
+
+    async def submit_or_spool(self, claimed: ClaimedTask, result: CodingResult, idem: str) -> None:
+        """``POST …/result``; if it still fails after retries, spool it for re-delivery.
+
+        A 404/409 means the task is gone or already finalized: nothing to spool.
+        """
+        try:
+            await self.client.submit_result(claimed.id, result, idempotency_key=idem)
+        except BackendError as exc:
+            if exc.status in {404, 409}:
+                log.warning("result for task %s not accepted (%s); dropping", claimed.id, exc)
+                return
+            assert self.spool is not None
+            path = self.spool.write(claimed.id, claimed.attempt, result, idem)
+            log.error("result for task %s undeliverable (%s); spooled to %s", claimed.id, exc, path)
+
+    def _retain_edits(
+        self,
+        claimed: ClaimedTask,
+        workspace: Workspace,
+        granted: frozenset[Capability],
+        result: CodingResult,
+    ) -> list[str]:
+        """Commit on the per-attempt branch iff ``git_commit`` was granted.
+
+        ``commit_created`` is always taken from evidence (``HEAD != base_head``),
+        never from intent. Returns notes for ``error`` (a failed commit attempt).
+        """
+        notes: list[str] = []
+        if Capability.GIT_COMMIT in granted and result.files_changed:
+            message = f"ai: task {claimed.id} attempt {claimed.attempt}"
+            try:
+                workspace.commit_as_worker(message)
+            except (GitError, WorkspaceError) as exc:
+                log.warning("commit on %s failed: %s", workspace.branch, exc)
+                notes.append(f"git_commit granted but the commit failed: {exc}")
+        try:
+            result.commit_created = workspace.has_commit()
+        except GitError as exc:
+            log.warning("could not read HEAD of %s: %s", workspace.worktree_path, exc)
+            result.commit_created = False
+        result.pushed = False  # git_push is Phase 5; nothing here ever pushes
+        return notes
+
+    async def _upload_artifacts(
+        self,
+        task_id: str,
+        workspace: Workspace,
+        diff: DiffCapture,
+        result: CodingResult,
+    ) -> tuple[str | None, list[str]]:
+        """Upload the patch (if anything changed) and one log per executed command.
+
+        Fills ``result.artifacts`` with the ids the backend returned, diff first. An
+        upload that fails after retries is simply omitted and noted — never a
+        fabricated id. Returns ``(diff_artifact_id, notes)``.
+        """
+        ids: list[str] = []
+        notes: list[str] = []
+        diff_artifact_id: str | None = None
+
+        async def upload(kind: str, name: str, data: bytes) -> str | None:
+            try:
+                meta = await self.client.upload_artifact(task_id, kind, name, data)
+                artifact_id = str(meta["id"])
+            except BackendError as exc:
+                notes.append(f"{kind} artifact {name} not uploaded: {exc}")
+                return None
+            except (KeyError, TypeError, ValueError) as exc:
+                notes.append(f"{kind} artifact {name} not uploaded: bad ArtifactMeta ({exc!r})")
+                return None
+            ids.append(artifact_id)
+            return artifact_id
+
+        if diff.changed_files:
+            diff_artifact_id = await upload(
+                "diff", DIFF_ARTIFACT_NAME, diff.diff_text.encode("utf-8", errors="replace")
+            )
+        seen: Counter[str] = Counter()
+        for run in workspace.recorded_runs:
+            seen[run.command_id] += 1
+            n = seen[run.command_id]
+            name = f"{run.command_id}.log" if n == 1 else f"{run.command_id}-{n}.log"
+            await upload("log", name, format_command_log(run))
+
+        result.artifacts = ids
+        return diff_artifact_id, notes
 
     async def _poll_for_cancel(self, task_id: str, workspace, adapter: CodingAgent) -> None:
         """Stop the job when the backend, the kill switch, or the run loop says so."""
@@ -255,13 +387,14 @@ class JobExecutor:
         policy: ProjectPolicy,
         proposal: CodingResult | None,
         adapter_error: str | None,
+        diff: DiffCapture,
     ) -> CodingResult:
         """Build the authoritative result from real git/test evidence.
 
         The adapter's proposal contributes only the human ``summary``. Every machine
-        field is re-derived here (BUILD_SPEC §6).
+        field is re-derived here (BUILD_SPEC §6). ``artifacts`` and ``commit_created``
+        are filled in afterwards from the upload responses and git evidence.
         """
-        diff = workspace.capture_diff()
         test_results: list[TestResult] = workspace.recorded_results
         any_test_failed = any(tr.exit_code != 0 for tr in test_results)
         canceled = workspace.cancel_event.is_set()
@@ -293,18 +426,20 @@ class JobExecutor:
             files_changed=diff.changed_files,
             test_results=test_results,
             review_required=policy.requires_review,
-            artifacts=([f"diff-ref:{uuid.uuid4().hex[:8]}"] if diff.changed_files else []),
-            # Commit/push only ever happen behind a granted capability + fresh approval.
-            # This worker never auto-commits or auto-pushes, so both are false here.
-            commit_created=False,
-            pushed=False,
+            artifacts=[],  # real ids only; set by _upload_artifacts
+            commit_created=False,  # set from git evidence by _retain_edits
+            pushed=False,  # git_push is Phase 5
             error=error,
         )
 
-    async def _emit_terminal(self, emit, workspace, result: CodingResult) -> None:
-        if result.files_changed:
+    async def _emit_terminal(self, emit, result: CodingResult, diff_artifact_id: str | None) -> None:
+        # task.diff.ready only when the diff really is fetchable (payload: artifact_id, files).
+        if diff_artifact_id is not None:
             await emit(
-                WorkerEvent(EventType.DIFF_READY, {"files": result.files_changed})
+                WorkerEvent(
+                    EventType.DIFF_READY,
+                    {"artifact_id": diff_artifact_id, "files": result.files_changed},
+                )
             )
         terminal = {
             ResultStatus.COMPLETED: EventType.COMPLETED,
@@ -327,8 +462,13 @@ class Worker:
         )
         self.workspace_manager = WorkspaceManager(settings)
         self.killswitch = KillSwitch(file_path=settings.killswitch_file)
+        self.spool = ResultSpool(settings.spool_dir)
         self.executor = JobExecutor(
-            settings, self.client, self.workspace_manager, killswitch=self.killswitch
+            settings,
+            self.client,
+            self.workspace_manager,
+            killswitch=self.killswitch,
+            spool=self.spool,
         )
         self._stop = asyncio.Event()
         # concurrency = 1 per workspace (repo path)
@@ -376,11 +516,13 @@ class Worker:
         log.info("pc-worker starting: %s", self.settings.masked())
         heartbeat = asyncio.ensure_future(self._heartbeat_loop())
         try:
+            await self.drain_spool()  # once at startup, then every iteration
             while not self._stop.is_set():
                 if self.killswitch.engaged():
                     log.warning(self.killswitch.reason())
                     await asyncio.sleep(5)
                     continue
+                await self.drain_spool()
                 try:
                     claimed = await self.client.next_task(self.settings.worker_id)
                 except BackendError as exc:
@@ -398,6 +540,14 @@ class Worker:
                 await heartbeat
             await self.client.aclose()
 
+    async def drain_spool(self) -> int:
+        """Re-submit results that could not be delivered earlier (same Idempotency-Key)."""
+        try:
+            return await resubmit_spooled(self.spool, self.client)
+        except Exception:  # noqa: BLE001 - the spool must never take the loop down
+            log.exception("spool drain failed")
+            return 0
+
     async def _dispatch(self, claimed: ClaimedTask) -> None:
         try:
             repo_path = self.workspace_manager.resolve_repo_path(
@@ -409,16 +559,16 @@ class Worker:
                 await self.client.post_event(
                     claimed.id, WorkerEvent(EventType.FAILED, {"error": str(exc)})
                 )
-                await self.client.submit_result(
-                    claimed.id,
-                    CodingResult(
-                        task_id=claimed.id,
-                        status=ResultStatus.FAILED,
-                        error=str(exc),
-                        review_required=claimed.requires_review,
-                    ),
-                    idempotency_key=f"result-{claimed.id}-{claimed.attempt}",
-                )
+            await self.executor.submit_or_spool(
+                claimed,
+                CodingResult(
+                    task_id=claimed.id,
+                    status=ResultStatus.FAILED,
+                    error=str(exc),
+                    review_required=claimed.requires_review,
+                ),
+                _idempotency_key(claimed.id, claimed.attempt),
+            )
             return
         async with self._lock_for(repo_path):
             try:

@@ -15,10 +15,12 @@ from starlette.concurrency import run_in_threadpool
 
 from ..config import Settings, get_settings
 from ..db import Task, get_engine, get_session
+from ..errors import forbidden, payload_too_large, validation
 from ..logging_config import client_request_id_var, get_logger, log_event, task_id_var
 from ..policy import pending_approval_for_task
 from ..schemas import (
     ApprovalOut,
+    ArtifactMeta,
     CodingResult,
     EventCreate,
     EventOut,
@@ -92,7 +94,21 @@ def _task_detail(session: Session, task) -> TaskDetail:
         result=CodingResult(**result) if result else None,
         pending_approval=pending_out,
         branch=(result or {}).get("branch"),
+        artifacts=_artifact_list(session, task.id),
     )
+
+
+def _artifact_list(session: Session, task_id: str) -> list[ArtifactMeta]:
+    rows = service.list_artifacts(session, task_id)
+    return [ArtifactMeta(**service.artifact_meta(a)) for a in rows]
+
+
+def _readable_task(session: Session, id: str, principal: Principal) -> Task:
+    """Device owner OR the worker executing this task may read it."""
+    task = service.get_owned_task(session, id, _OwnerShim(principal.user_id))
+    if principal.worker is not None and task.worker_id not in (None, principal.worker.id):
+        raise forbidden("Task assigned to another worker")
+    return task
 
 
 @router.get("/v1/tasks/{id}", response_model=TaskDetail)
@@ -101,13 +117,87 @@ def get_task(
     principal: Principal = Depends(require_principal),
     session: Session = Depends(get_session),
 ) -> TaskDetail:
-    # Device owner OR the worker executing this task may read its state.
-    task = service.get_owned_task(session, id, _OwnerShim(principal.user_id))
-    if principal.worker is not None and task.worker_id not in (None, principal.worker.id):
-        from ..errors import forbidden
-
-        raise forbidden("Task assigned to another worker")
+    task = _readable_task(session, id, principal)
     return _task_detail(session, task)
+
+
+# --- artifacts (Phase 3) -------------------------------------------------------
+
+@router.get("/v1/tasks/{id}/artifacts", response_model=list[ArtifactMeta])
+def list_artifacts(
+    id: str,
+    principal: Principal = Depends(require_principal),
+    session: Session = Depends(get_session),
+) -> list[ArtifactMeta]:
+    task = _readable_task(session, id, principal)
+    return _artifact_list(session, task.id)
+
+
+@router.post("/v1/tasks/{id}/artifacts", response_model=ArtifactMeta, status_code=201)
+async def upload_artifact(
+    id: str,
+    request: Request,
+    kind: str,
+    name: str | None = None,
+    ctx: WorkerContext = Depends(require_worker),
+    session: Session = Depends(get_session),
+    settings: Settings = Depends(get_settings),
+) -> ArtifactMeta:
+    """Store an artifact's raw bytes for a task the worker is executing.
+
+    The body is opaque and untrusted: it is hashed and written to the blob
+    store as-is, never parsed. Bodies over ``ARTIFACT_MAX_BYTES`` are a 413.
+    Identical bytes re-uploaded for the same task+kind return the existing
+    artifact (201 either way), so a retried upload is safe.
+    """
+    task = service.get_owned_task(session, id, _worker_as_owner(ctx))
+    _assert_worker_owns(task, ctx)
+    if kind not in service.ARTIFACT_KINDS:
+        raise validation(f"kind must be one of {', '.join(service.ARTIFACT_KINDS)}")
+    safe_name = service.sanitize_artifact_name(kind, name)
+    cap = settings.artifact_max_bytes
+    declared = request.headers.get("content-length")
+    if declared is not None and declared.isdigit() and int(declared) > cap:
+        raise payload_too_large(f"Artifact exceeds {cap} bytes")
+    data = await request.body()
+    if len(data) > cap:
+        raise payload_too_large(f"Artifact exceeds {cap} bytes")
+    row, created = await run_in_threadpool(
+        service.store_artifact, session, task, kind=kind, name=safe_name, data=data
+    )
+    session.commit()
+    log_event(
+        log, 20, "artifact.upload",
+        task_id=task.id, artifact_id=row.id, kind=kind, size=len(data), created=created,
+    )
+    return ArtifactMeta(**service.artifact_meta(row))
+
+
+@router.get("/v1/tasks/{id}/artifacts/{artifact_id}")
+def download_artifact(
+    id: str,
+    artifact_id: str,
+    principal: Principal = Depends(require_principal),
+    session: Session = Depends(get_session),
+) -> Response:
+    """Return the artifact's bytes verbatim (owner- and task-scoped).
+
+    The content is untrusted; it is served inline as text with ``nosniff`` so a
+    browser never interprets a diff or log as anything else.
+    """
+    task = _readable_task(session, id, principal)
+    row = service.get_task_artifact(session, task.id, artifact_id)
+    data = service.artifact_bytes(row)
+    media_type = service.ARTIFACT_MEDIA_TYPES.get(row.kind, "text/plain; charset=utf-8")
+    return Response(
+        content=data,
+        media_type=media_type,
+        headers={
+            "X-Content-Type-Options": "nosniff",
+            "Content-Disposition": f'inline; filename="{row.name}"',
+            "Cache-Control": "private, no-store",
+        },
+    )
 
 
 def sse_frame(ev: dict) -> str:
@@ -242,8 +332,6 @@ def _worker_as_owner(ctx: WorkerContext):
 
 
 def _assert_worker_owns(task, ctx: WorkerContext) -> None:
-    from ..errors import forbidden
-
     # Worker may only touch tasks of its own user AND assigned to it (or unassigned).
     if task.worker_id not in (None, ctx.worker.id):
         raise forbidden("Task assigned to another worker")

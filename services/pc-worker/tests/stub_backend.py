@@ -7,12 +7,16 @@ uses, assigns monotonic event sequences, and dedupes result submissions by
 
 from __future__ import annotations
 
+import hashlib
 import json
 import uuid
 from datetime import UTC, datetime
 from typing import Any
 
 import httpx
+
+ARTIFACT_KINDS = {"diff", "log"}
+ARTIFACT_MAX_BYTES = 5 * 1024 * 1024  # contract: 413 above the 5 MB cap
 
 
 def _now() -> str:
@@ -33,6 +37,13 @@ class FakeBackend:
         self.pair_requests: list[dict[str, Any]] = []
         self._seq: dict[str, int] = {}
         self.fail_result_times: int = 0  # force N transient 503s on result submit
+        # When set, EVERY result submit returns this status (e.g. 409 = already finalized).
+        self.force_result_status: int | None = None
+        # Artifacts: task_id -> [ArtifactMeta + "data" bytes]; content-addressed per task.
+        self.artifacts: dict[str, list[dict[str, Any]]] = {}
+        self.artifact_uploads: list[tuple[str, str, str]] = []  # (task_id, kind, name) seen
+        self.fail_artifact_times: int = 0  # force N transient 503s on artifact upload
+        self.fail_artifacts: bool = False  # every artifact upload returns 503
 
     # -- driving helpers -----------------------------------------------------
 
@@ -70,6 +81,18 @@ class FakeBackend:
 
     def event_types(self, task_id: str) -> list[str]:
         return [e["type"] for e in self.events.get(task_id, [])]
+
+    def events_of(self, task_id: str, event_type: str) -> list[dict[str, Any]]:
+        return [e for e in self.events.get(task_id, []) if e["type"] == event_type]
+
+    def artifact(self, task_id: str, artifact_id: str) -> dict[str, Any] | None:
+        for meta in self.artifacts.get(task_id, []):
+            if meta["id"] == artifact_id:
+                return meta
+        return None
+
+    def artifacts_of_kind(self, task_id: str, kind: str) -> list[dict[str, Any]]:
+        return [m for m in self.artifacts.get(task_id, []) if m["kind"] == kind]
 
     # -- transport handler ---------------------------------------------------
 
@@ -124,10 +147,34 @@ class FakeBackend:
             self.events.setdefault(task_id, []).append(event)
             return httpx.Response(201, json=event)
 
+        if method == "POST" and path.endswith("/artifacts"):
+            return self._upload_artifact(request)
+
+        if method == "GET" and path.endswith("/artifacts"):
+            task_id = path.split("/")[3]
+            if task_id not in self.tasks:
+                return httpx.Response(404, json={"error": {"code": "not_found", "message": "no"}})
+            return httpx.Response(200, json=[self._meta(m) for m in self.artifacts.get(task_id, [])])
+
+        if method == "GET" and "/artifacts/" in path:
+            task_id, artifact_id = path.split("/")[3], path.split("/")[5]
+            meta = self.artifact(task_id, artifact_id)
+            if meta is None:
+                return httpx.Response(404, json={"error": {"code": "not_found", "message": "no"}})
+            ctype = "text/x-diff" if meta["kind"] == "diff" else "text/plain"
+            return httpx.Response(200, content=meta["data"], headers={"Content-Type": ctype})
+
         if method == "POST" and path.endswith("/result"):
             task_id = path.split("/")[3]
             key = request.headers.get("Idempotency-Key", "")
             self.result_submissions.append(key)
+            if task_id not in self.tasks:
+                return httpx.Response(404, json={"error": {"code": "not_found", "message": "no"}})
+            if self.force_result_status is not None:
+                return httpx.Response(
+                    self.force_result_status,
+                    json={"error": {"code": "forced", "message": "forced by test"}},
+                )
             if self.fail_result_times > 0:
                 self.fail_result_times -= 1
                 return httpx.Response(503, json={"error": {"code": "again", "message": "retry"}})
@@ -140,7 +187,48 @@ class FakeBackend:
 
         return httpx.Response(404, json={"error": {"code": "unknown", "message": path}})
 
+    def _upload_artifact(self, request: httpx.Request) -> httpx.Response:
+        """``POST /v1/tasks/{id}/artifacts?kind=diff|log&name=…`` (raw body) -> ArtifactMeta."""
+        task_id = request.url.path.split("/")[3]
+        kind = request.url.params.get("kind", "")
+        name = request.url.params.get("name") or ("patch.diff" if kind == "diff" else f"{kind}.txt")
+        self.artifact_uploads.append((task_id, kind, name))
+        if task_id not in self.tasks:
+            return httpx.Response(404, json={"error": {"code": "not_found", "message": "no"}})
+        if kind not in ARTIFACT_KINDS:
+            return httpx.Response(
+                422, json={"error": {"code": "validation", "message": f"bad kind {kind!r}"}}
+            )
+        if self.fail_artifacts or self.fail_artifact_times > 0:
+            if self.fail_artifact_times > 0:
+                self.fail_artifact_times -= 1
+            return httpx.Response(503, json={"error": {"code": "again", "message": "retry"}})
+        data = request.content or b""
+        if len(data) > ARTIFACT_MAX_BYTES:
+            return httpx.Response(413, json={"error": {"code": "too_large", "message": "5 MB cap"}})
+        digest = hashlib.sha256(data).hexdigest()
+        # Content-addressed: identical bytes (same kind/name) return the same artifact.
+        for meta in self.artifacts.get(task_id, []):
+            if meta["content_hash"] == digest and meta["kind"] == kind and meta["name"] == name:
+                return httpx.Response(201, json=self._meta(meta))
+        meta = {
+            "id": str(uuid.uuid4()),
+            "task_id": task_id,
+            "kind": kind,
+            "name": name,
+            "size": len(data),
+            "content_hash": digest,
+            "created_at": _now(),
+            "data": data,
+        }
+        self.artifacts.setdefault(task_id, []).append(meta)
+        return httpx.Response(201, json=self._meta(meta))
+
     # -- serializers ---------------------------------------------------------
+
+    @staticmethod
+    def _meta(meta: dict[str, Any]) -> dict[str, Any]:
+        return {k: v for k, v in meta.items() if k != "data"}
 
     def _claimed(self, task_id: str) -> dict[str, Any]:
         t = self.tasks[task_id]
@@ -154,6 +242,7 @@ class FakeBackend:
             "latest_sequence": self._seq.get(task_id, 0),
             "branch": None,
             "pending_approval": t.get("pending_approval"),
+            "artifacts": [self._meta(m) for m in self.artifacts.get(task_id, [])],
         }
 
 
