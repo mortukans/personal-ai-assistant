@@ -39,6 +39,10 @@ These were real defects surfaced by running the pieces together (not caught by p
 - **OAuth integrations** (`/v1/integrations/*`) — phase-3 stubs: placeholder authorize URL/state; need real client registration, callback handling, and encrypted token storage.
 - **Realtime voice** — not implemented; push-to-talk STT→LLM→TTS is the MVP path. Realtime is a documented phase-2 upgrade (see `contracts/RESEARCH_FACTS.md`).
 
+## Full review (2026-12-04)
+
+A four-way independent review found ~45 issues, a dozen of which block any real on-device use (first-device pairing, watch backend URL, no task composer, `assistant.query` dead end, false-success window, unscheduled lease recovery, an unsafe real-Claude adapter). **The complete findings and the six-phase fix plan are in [REVIEW_AND_FIX_PLAN.md](REVIEW_AND_FIX_PLAN.md)** — treat that as the authoritative status until it is worked through.
+
 ## Known contract gaps (flagged by the infra pass; not yet added)
 - No `DELETE /v1/workers/{id}` (worker revoke) endpoint — runbook has a manual workaround.
 - No global kill-switch endpoint — the worker has a local kill-switch file; a server-side one is TODO.
