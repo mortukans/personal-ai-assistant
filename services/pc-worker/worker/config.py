@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 from pathlib import Path
 
 from pydantic import BaseModel, Field
@@ -22,6 +23,42 @@ WORKER_DIR = Path(__file__).resolve().parent.parent
 def default_spool_dir() -> Path:
     """``var/spool`` under the worker directory (gitignored via ``var/``)."""
     return WORKER_DIR / "var" / "spool"
+
+
+# Git for Windows refuses a linked worktree whose path (plus the ``.git`` file and the
+# repo's ``.git/worktrees/<name>`` entry) pushes past MAX_PATH ("'$GIT_DIR' too big",
+# "Filename too long"), independent of core.longpaths. Keep the worktree root short.
+WORKTREE_DIR_MAX_LEN = 110
+
+
+def default_worktree_dir() -> Path:
+    """The confinement root the worker owns (BUILD_SPEC §12), never ``%TEMP%``.
+
+    ``var/worktrees`` under the worker directory when that path is short enough for git on
+    Windows; otherwise a worker-owned directory under ``%LOCALAPPDATA%`` (or ``~/.local/share``)
+    so deep checkouts still work. Override with ``WORKER_WORKTREE_DIR``.
+    """
+    preferred = WORKER_DIR / "var" / "worktrees"
+    if os.name != "nt" or len(str(preferred)) <= WORKTREE_DIR_MAX_LEN:
+        return preferred
+    base = os.environ.get("LOCALAPPDATA") or str(Path.home() / ".local" / "share")
+    return Path(base) / "assistant-worker" / "worktrees"
+
+
+# Tool caches excluded from the captured patch (BUILD_SPEC §12). A trailing ``/`` marks
+# a directory; each pattern is matched at any depth.
+DEFAULT_DIFF_EXCLUDES: tuple[str, ...] = (
+    ".pytest_cache/",
+    "__pycache__/",
+    "*.pyc",
+    ".mypy_cache/",
+    ".ruff_cache/",
+    "node_modules/",
+    ".DS_Store",
+)
+
+# Bare interpreter names in an allowlisted argv that mean "the worker's own interpreter".
+_PYTHON_ALIASES = frozenset({"python", "python3", "python.exe", "python3.exe", "py"})
 
 
 def load_dotenv(path: str | os.PathLike[str]) -> dict[str, str]:
@@ -61,6 +98,14 @@ class Settings(BaseModel):
     claude_adapter: str = "mock"  # mock | claude_agent_sdk
     claude_model: str = "claude-opus-5-5"
     anthropic_api_key: str = ""  # real adapter only; never logged, never prompted
+    # Spend caps for the real adapter (BUILD_SPEC §12); the runtime cap still applies.
+    claude_max_turns: int = 40
+    claude_max_budget_usd: float = 2.0
+
+    # Where isolated worktrees are created (a path the worker owns, not %TEMP%).
+    worktree_dir: str = Field(default_factory=lambda: str(default_worktree_dir()))
+    # Tool-cache patterns excluded from the captured patch / files_changed.
+    diff_excludes: list[str] = Field(default_factory=lambda: list(DEFAULT_DIFF_EXCLUDES))
 
     workspace_roots: list[str] = Field(default_factory=list)
     projects: dict[str, str] = Field(default_factory=dict)  # path_key/project_id -> abs path
@@ -132,6 +177,60 @@ def _parse_project_commands(value: str) -> dict[str, dict[str, list[str]]]:
     return out
 
 
+def _parse_diff_excludes(value: str | None) -> list[str]:
+    """Comma list; unset or empty means the defaults, ``none`` disables excludes."""
+    if value is None or not value.strip():
+        return list(DEFAULT_DIFF_EXCLUDES)
+    if value.strip().lower() == "none":
+        return []
+    return [p.strip() for p in value.split(",") if p.strip()]
+
+
+class CommandResolutionError(SystemExit):
+    """An allowlisted executable cannot be resolved: the worker refuses to start."""
+
+
+def resolve_command_argv(argv: list[str]) -> list[str]:
+    """Resolve ``argv[0]`` to an absolute executable path (BUILD_SPEC §12).
+
+    A bare ``python`` means the worker's own interpreter, isolated (``python -I``).
+    Any other bare name goes through ``shutil.which``; a path must exist as a file.
+    Raises :class:`CommandResolutionError` when it cannot be resolved.
+    """
+    if not argv:
+        raise CommandResolutionError("allowlisted command has an empty argv")
+    head, rest = argv[0], argv[1:]
+    if head.lower() in _PYTHON_ALIASES:
+        from worker.execution.runner import python_argv
+
+        return python_argv(*rest)
+    if Path(head).name != head:  # contains a directory component: must exist as given
+        candidate = Path(head)
+        if not candidate.is_file():
+            raise CommandResolutionError(f"allowlisted executable {head!r} does not exist")
+        return [str(candidate.resolve()), *rest]
+    found = shutil.which(head)
+    if found is None:
+        raise CommandResolutionError(
+            f"allowlisted executable {head!r} was not found on PATH; "
+            "use an absolute path in WORKER_PROJECT_COMMANDS"
+        )
+    return [str(Path(found).resolve()), *rest]
+
+
+def resolve_project_commands(settings: Settings) -> Settings:
+    """Resolve every allowlisted command's executable in place and return ``settings``."""
+    for key, cmds in settings.project_commands.items():
+        for cid, argv in cmds.items():
+            try:
+                cmds[cid] = resolve_command_argv(argv)
+            except CommandResolutionError as exc:
+                raise CommandResolutionError(
+                    f"WORKER_PROJECT_COMMANDS[{key!r}][{cid!r}]: {exc}"
+                ) from exc
+    return settings
+
+
 MOCK_MODES = ("auto", "success", "failure", "timeout")
 
 
@@ -179,6 +278,10 @@ def load_settings(
         claude_adapter=get("CLAUDE_ADAPTER", "mock") or "mock",
         claude_model=get("CLAUDE_MODEL", "claude-opus-5-5") or "claude-opus-5-5",
         anthropic_api_key=get("ANTHROPIC_API_KEY"),
+        claude_max_turns=max(get_int("WORKER_CLAUDE_MAX_TURNS", 40), 1),
+        claude_max_budget_usd=get_float("WORKER_CLAUDE_MAX_BUDGET_USD", 2.0),
+        worktree_dir=get("WORKER_WORKTREE_DIR") or str(default_worktree_dir()),
+        diff_excludes=_parse_diff_excludes(env.get("WORKER_DIFF_EXCLUDES")),
         workspace_roots=_split_roots(get("WORKSPACE_ROOTS")),
         projects=_parse_projects(get("WORKER_PROJECTS")),
         project_commands=_parse_project_commands(get("WORKER_PROJECT_COMMANDS")),

@@ -70,6 +70,7 @@ _DEFAULT_GIT_SUBCOMMANDS = frozenset(
         "show",
         "ls-files",
         "symbolic-ref",
+        "for-each-ref",  # remote-ref snapshots: push evidence (BUILD_SPEC §12)
         "commit",  # still gated by capability+approval at the orchestration layer
     }
 )

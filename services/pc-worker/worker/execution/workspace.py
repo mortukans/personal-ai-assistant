@@ -9,21 +9,20 @@ test results. Nothing the adapter returns is trusted as evidence.
 from __future__ import annotations
 
 import asyncio
+import os
 import re
 import shutil
-import tempfile
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from worker.config import Settings
-from worker.execution.git_ops import DiffCapture, GitOps
+from worker.execution.git_ops import DiffCapture, GitOps, RefSnapshot
 from worker.execution.runner import CommandRunner, RunResult
 from worker.models import Capability, ProjectPolicy, TestResult
 from worker.security.allowlist import CommandAllowlist
 from worker.security.paths import PathPolicyError, resolve_within_roots
-from worker.security.secrets import SecretsPolicy
-
-_SECRET_ENV_HINTS = ("TOKEN", "SECRET", "PASSWORD", "API_KEY", "APIKEY", "ANTHROPIC")
+from worker.security.secrets import SecretsPolicy, is_secret_env_name
 
 
 class WorkspaceError(RuntimeError):
@@ -31,16 +30,12 @@ class WorkspaceError(RuntimeError):
 
 
 def _safe_child_env() -> dict[str, str]:
-    """A process env for test/build children with worker secrets stripped out."""
-    import os
+    """A process env for test/build children with worker secrets stripped out.
 
-    out: dict[str, str] = {}
-    for key, val in os.environ.items():
-        upper = key.upper()
-        if any(hint in upper for hint in _SECRET_ENV_HINTS):
-            continue
-        out[key] = val
-    return out
+    ``worker.main`` already scrubs ``os.environ`` at startup (BUILD_SPEC §12); this is
+    the same rule applied again, so a workspace built outside ``main()`` is safe too.
+    """
+    return {key: val for key, val in os.environ.items() if not is_secret_env_name(key)}
 
 
 def _branch_suffix(task_id: str) -> str:
@@ -68,6 +63,7 @@ class Workspace:
     _recorded: list[TestResult] = field(default_factory=list)
     # Every allowlisted command run, with its captured output (uploaded as a log artifact).
     _runs: list[RunResult] = field(default_factory=list)
+    diff_excludes: tuple[str, ...] = ()
 
     # -- adapter-facing surface ---------------------------------------------
 
@@ -97,8 +93,22 @@ class Workspace:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
 
+    def may_run_commands(self) -> bool:
+        """``run_tests`` or ``run_build`` granted: the only way a command may run."""
+        return self.policy.allows(Capability.RUN_TESTS) or self.policy.allows(
+            Capability.RUN_BUILD
+        )
+
     async def run_command(self, command_id: str, timeout_seconds: float = 300.0) -> RunResult:
-        """Run an allowlisted command in the worktree and record it as evidence."""
+        """Run an allowlisted command in the worktree and record it as evidence.
+
+        Requires a granted ``run_tests`` or ``run_build`` capability (BUILD_SPEC §12).
+        """
+        if not self.may_run_commands():
+            raise WorkspaceError(
+                "run_tests/run_build capability not granted; refusing to run "
+                f"command {command_id!r}"
+            )
         argv = self._commands.resolve(command_id)  # raises if not allowlisted
         result = await self._runner.run(
             command_id,
@@ -132,8 +142,16 @@ class Workspace:
         return list(self._runs)
 
     def capture_diff(self) -> DiffCapture:
-        """The real patch against ``base_head`` (untracked files included)."""
-        return self._git.capture_diff(self.worktree_path, self.base_head)
+        """The real patch against ``base_head`` (untracked files included, caches excluded)."""
+        return self._git.capture_diff(self.worktree_path, self.base_head, excludes=self.diff_excludes)
+
+    def snapshot_refs(self) -> RefSnapshot:
+        """``HEAD`` + remote-ref tips: the evidence for commit/push detection."""
+        return self._git.snapshot_refs(self.worktree_path, self.repo_path)
+
+    def secrets_policy(self) -> SecretsPolicy:
+        """The secret-path policy rooted at the worktree (for the real adapter's hook)."""
+        return self._secrets
 
     def commit_as_worker(self, message: str) -> bool:
         """Commit the worktree's changes on the per-attempt branch (git_commit required).
@@ -203,9 +221,7 @@ class WorkspaceManager:
             raise WorkspaceError(
                 f"branch {branch!r} already exists in {repo_path}; refusing to reuse it"
             )
-        worktree_path = tempfile.mkdtemp(prefix="pcw-worktree-")
-        # git worktree add refuses a pre-existing non-empty dir; remove the temp dir first.
-        shutil.rmtree(worktree_path, ignore_errors=True)
+        worktree_path = self._new_worktree_path(task_id, attempt)
         self.git.add_worktree(repo_path, worktree_path, branch, base=base_head)
         return Workspace(
             task_id=task_id,
@@ -225,7 +241,29 @@ class WorkspaceManager:
                 if policy.secret_globs
                 else SecretsPolicy(root=worktree_path)
             ),
+            diff_excludes=tuple(self.settings.diff_excludes),
         )
+
+    def _new_worktree_path(self, task_id: str, attempt: int) -> str:
+        """A fresh, non-existent directory under ``WORKER_WORKTREE_DIR`` (BUILD_SPEC §12).
+
+        The worktree is the confinement root for everything the model may touch, so it
+        lives under a directory the worker owns rather than ``%TEMP%``.
+        """
+        base = Path(self.settings.worktree_dir)
+        base.mkdir(parents=True, exist_ok=True)
+        # Keep the directory name short: the worktree path is a prefix of every path the
+        # model and git touch, and Windows' 260-char limit bites on deep checkouts
+        # ("could not create leading directories ... Filename too long"). The full task id
+        # is on the branch name; the directory only needs to be unique.
+        short = _branch_suffix(task_id)[:8]
+        for _ in range(8):
+            name = f"{short}-a{max(int(attempt), 1)}-{uuid.uuid4().hex[:6]}"
+            candidate = base / name
+            if not candidate.exists():
+                # git worktree add refuses a pre-existing non-empty dir, so never create it.
+                return str(candidate)
+        raise WorkspaceError(f"could not allocate a worktree directory under {base}")
 
     def cleanup(self, workspace: Workspace, *, keep_branch: bool = False) -> None:
         """Tear down the worktree.
