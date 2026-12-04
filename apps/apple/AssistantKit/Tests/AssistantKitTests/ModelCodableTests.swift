@@ -17,7 +17,47 @@ final class ModelCodableTests: XCTestCase {
         XCTAssertEqual(result.commitCreated, false)
         XCTAssertEqual(result.pushed, false)
         XCTAssertNil(result.error)
-        XCTAssertEqual(result.diffArtifactRef, "diff-ref:9c1a...")
+        // Artifact ids are plain ids now (diff first, then logs) — no `diff-ref:` placeholder.
+        XCTAssertEqual(result.artifacts?.count, 2)
+        XCTAssertEqual(result.artifacts?.first, "7c1e2a3b-4d5f-4a6b-8c7d-9e0f1a2b3c4d")
+        XCTAssertFalse(result.artifacts?.contains { $0.hasPrefix("diff-ref:") } ?? true)
+    }
+
+    func testTaskDetailDecodesArtifactsAndIdentifiesDiffByKind() throws {
+        let json = #"{"id":"t-1","task_type":"coding.request","state":"completed","project_id":"p1","worker_id":"w1","instruction":"fix","requested_capabilities":["read_repo"],"created_at":"2026-12-02T12:00:00Z","updated_at":"2026-12-02T12:05:00Z","latest_sequence":8,"branch":"ai/task-t-1-a1","artifacts":[{"id":"art-log","task_id":"t-1","kind":"log","name":"unit-tests.log","size":120,"created_at":"2026-12-02T12:04:00Z"},{"id":"art-diff","task_id":"t-1","kind":"diff","name":"patch.diff","size":512,"content_hash":"ab12","created_at":"2026-12-02T12:04:30Z"},{"id":"art-new","task_id":"t-1","kind":"coverage","name":"cov.txt","size":1,"created_at":"2026-12-02T12:04:31Z"}]}"#
+        let detail = try Wire.decoder.decode(TaskDetail.self, from: Data(json.utf8))
+        XCTAssertEqual(detail.artifacts.count, 3)
+        XCTAssertEqual(detail.diffArtifact?.id, "art-diff")
+        XCTAssertEqual(detail.diffArtifact?.name, "patch.diff")
+        XCTAssertEqual(detail.diffArtifact?.contentHash, "ab12")
+        XCTAssertEqual(detail.logArtifacts.map(\.id), ["art-log"])
+        XCTAssertNil(detail.artifacts[0].contentHash)
+        // Unknown kinds decode without failing the whole detail.
+        XCTAssertEqual(detail.artifacts[2].kind, .unknown("coverage"))
+        XCTAssertEqual(detail.artifacts[2].kind.rawValue, "coverage")
+        // Not sent by the backend today → nil, so Retry falls back to the contract defaults.
+        XCTAssertNil(detail.maxRuntimeSeconds)
+        XCTAssertNil(detail.requiresReview)
+        // Round-trip keeps the artifact list.
+        let again = try Wire.decoder.decode(TaskDetail.self, from: Wire.encoder.encode(detail))
+        XCTAssertEqual(again, detail)
+    }
+
+    func testTaskDetailArtifactsDefaultEmptyWhenAbsent() throws {
+        let json = #"{"id":"t-2","task_type":"coding.request","state":"running","project_id":null,"worker_id":null,"instruction":"fix","requested_capabilities":[],"created_at":"2026-12-02T12:00:00Z","updated_at":"2026-12-02T12:00:00Z","max_runtime_seconds":600,"requires_review":false}"#
+        let detail = try Wire.decoder.decode(TaskDetail.self, from: Data(json.utf8))
+        XCTAssertTrue(detail.artifacts.isEmpty)
+        XCTAssertNil(detail.diffArtifact)
+        XCTAssertEqual(detail.maxRuntimeSeconds, 600)
+        XCTAssertEqual(detail.requiresReview, false)
+    }
+
+    func testArtifactKindRawValuesMatchContract() {
+        XCTAssertEqual(ArtifactMeta.Kind(rawValue: "diff"), .diff)
+        XCTAssertEqual(ArtifactMeta.Kind(rawValue: "log"), .log)
+        XCTAssertEqual(ArtifactMeta.Kind(rawValue: "result"), .result)
+        XCTAssertEqual(ArtifactMeta.Kind.diff.rawValue, "diff")
+        XCTAssertEqual(ArtifactMeta.Kind.log.rawValue, "log")
     }
 
     func testCodingResultRoundTripsStably() throws {
@@ -39,6 +79,10 @@ final class ModelCodableTests: XCTestCase {
         let testRun = events.first { $0.type == .testRunCompleted }
         XCTAssertEqual(testRun?.payload?["passed"]?.intValue, 12)
         XCTAssertEqual(testRun?.payload?["failed"]?.intValue, 0)
+        // task.diff.ready carries the real artifact id + files (BUILD_SPEC §11).
+        let diffReady = events.first { $0.type == .diffReady }
+        XCTAssertEqual(diffReady?.payload?["artifact_id"]?.stringValue, "7c1e2a3b-4d5f-4a6b-8c7d-9e0f1a2b3c4d")
+        XCTAssertEqual(diffReady?.payload?["files"]?.arrayValue?.count, 2)
     }
 
     func testTaskCreateDecodesFixture() throws {

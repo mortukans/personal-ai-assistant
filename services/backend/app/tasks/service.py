@@ -417,17 +417,144 @@ def append_worker_event(
 
 def _store_result(session: Session, task: Task, result: dict) -> None:
     store = get_blob_store()
-    key, digest = store.put(json.dumps(result).encode("utf-8"), kind="result")
+    data = json.dumps(result).encode("utf-8")
+    key, digest = store.put(data, kind="result")
     session.add(
         Artifact(
             id=new_id(),
             task_id=task.id,
             kind="result",
+            name="result.json",
+            size=len(data),
             storage_key=key,
             content_hash=digest,
             created_at=iso(),
         )
     )
+
+
+# ---------------------------------------------------------------------------
+# Artifacts (Phase 3): the diff and command logs the worker uploads
+# ---------------------------------------------------------------------------
+
+ARTIFACT_KINDS = ("diff", "log")
+# The result JSON is stored as an artifact too, but it is internal: it is
+# surfaced through TaskDetail.result, never listed or downloadable as a file.
+_INTERNAL_ARTIFACT_KINDS = ("result",)
+ARTIFACT_MEDIA_TYPES = {
+    "diff": "text/x-diff; charset=utf-8",
+    "log": "text/plain; charset=utf-8",
+}
+_ARTIFACT_NAME_MAX = 128
+
+
+def default_artifact_name(kind: str) -> str:
+    return "patch.diff" if kind == "diff" else f"{kind}.txt"
+
+
+def sanitize_artifact_name(kind: str, name: str | None) -> str:
+    """A plain file name, safe to echo in a Content-Disposition header.
+
+    The worker supplies the name; it is untrusted. Anything that is not a
+    simple file name (path separators, control characters, quotes, leading
+    dots, over-long) is a 422 rather than silently rewritten, so a client
+    bug is visible instead of producing a surprising name.
+    """
+    if name is None or name == "":
+        return default_artifact_name(kind)
+    if (
+        len(name) > _ARTIFACT_NAME_MAX
+        or name.startswith(".")
+        or any(c in name for c in '/\\"\r\n\t')
+        or any(ord(c) < 32 or ord(c) == 127 for c in name)
+        or not all(c.isalnum() or c in "._-" for c in name)
+    ):
+        raise validation("name must be a plain file name ([A-Za-z0-9._-], not starting with '.')")
+    return name
+
+
+def store_artifact(
+    session: Session, task: Task, *, kind: str, name: str, data: bytes
+) -> tuple[Artifact, bool]:
+    """Store uploaded bytes content-addressed and record an Artifact row.
+
+    Returns ``(artifact, created)``. A re-upload of identical bytes for the same
+    task and kind returns the existing row (idempotent retries), so the worker
+    may retry without creating duplicates. The bytes are opaque: nothing here
+    parses or interprets them.
+    """
+    if kind not in ARTIFACT_KINDS:
+        raise validation(f"kind must be one of {', '.join(ARTIFACT_KINDS)}")
+    store = get_blob_store()
+    key, digest = store.put(data, kind=kind)
+    existing = session.exec(
+        select(Artifact).where(
+            Artifact.task_id == task.id,
+            Artifact.kind == kind,
+            Artifact.content_hash == digest,
+        )
+    ).first()
+    if existing is not None:
+        return existing, False
+    row = Artifact(
+        id=new_id(),
+        task_id=task.id,
+        kind=kind,
+        name=name,
+        size=len(data),
+        storage_key=key,
+        content_hash=digest,
+        created_at=iso(),
+    )
+    session.add(row)
+    session.flush()
+    record_audit(
+        session,
+        action="artifact.upload",
+        outcome="ok",
+        actor_id=task.worker_id,
+        resource_id=task.id,
+        detail={"artifact_id": row.id, "kind": kind, "name": name, "size": len(data)},
+    )
+    return row, True
+
+
+def list_artifacts(session: Session, task_id: str) -> list[Artifact]:
+    """A task's client-visible artifacts (diff, logs) oldest first."""
+    return list(
+        session.exec(
+            select(Artifact)
+            .where(
+                Artifact.task_id == task_id,
+                Artifact.kind.not_in(_INTERNAL_ARTIFACT_KINDS),
+            )
+            .order_by(Artifact.created_at, Artifact.id)
+        ).all()
+    )
+
+
+def get_task_artifact(session: Session, task_id: str, artifact_id: str) -> Artifact:
+    """An artifact of THIS task: anything else (other task, internal kind) is a 404."""
+    row = session.get(Artifact, artifact_id)
+    if row is None or row.task_id != task_id or row.kind in _INTERNAL_ARTIFACT_KINDS:
+        raise not_found("Artifact not found")
+    return row
+
+
+def artifact_meta(row: Artifact) -> dict:
+    return {
+        "id": row.id,
+        "task_id": row.task_id,
+        "kind": row.kind,
+        "name": row.name,
+        "size": row.size,
+        "content_hash": row.content_hash,
+        "created_at": row.created_at,
+    }
+
+
+def artifact_bytes(row: Artifact) -> bytes:
+    return get_blob_store().get(row.storage_key)
 
 
 def latest_result(session: Session, task_id: str) -> dict | None:

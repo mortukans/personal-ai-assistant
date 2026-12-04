@@ -5,6 +5,7 @@ import AssistantKit
 /// worker association. The `path_key` is a logical key the worker maps locally (BUILD_SPEC §7).
 struct ProjectsView: View {
     @EnvironmentObject private var model: AppModel
+    @State private var showAddProject = false
 
     var body: some View {
         NavigationStack {
@@ -28,11 +29,33 @@ struct ProjectsView: View {
                     .padding(.vertical, 4)
                 }
             }
-            .overlay { if model.projects.isEmpty { ContentUnavailableView("No projects", systemImage: "folder") } }
+            .overlay {
+                if model.projects.isEmpty {
+                    ContentUnavailableView("No projects", systemImage: "folder",
+                                           description: Text("Tap + to register a project on a paired PC."))
+                }
+            }
             .navigationTitle("Projects")
-            .refreshable { if let p = try? await model.session.api.projects() { model.projects = p } }
-            .task { if let p = try? await model.session.api.projects() { model.projects = p } }
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button { showAddProject = true } label: { Label("Add project", systemImage: "plus") }
+                }
+            }
+            .sheet(isPresented: $showAddProject, onDismiss: { Task { await reload() } }) {
+                AddProjectView { created in
+                    // Show it immediately; the authoritative list is re-fetched on dismiss.
+                    if !model.projects.contains(where: { $0.id == created.id }) { model.projects.append(created) }
+                }
+                .environmentObject(model)
+            }
+            .refreshable { await reload() }
+            .task { await reload() }
         }
+    }
+
+    private func reload() async {
+        if let p = try? await model.session.api.projects() { model.projects = p }
+        if let w = try? await model.session.api.workers() { model.workers = w }
     }
 
     private func workerName(_ id: String) -> String {

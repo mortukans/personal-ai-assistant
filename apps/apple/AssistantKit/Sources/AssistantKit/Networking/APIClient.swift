@@ -116,6 +116,23 @@ public final class APIClient: Sendable {
         try await requestVoid(.POST, "/v1/tasks/\(id)/cancel")
     }
 
+    // MARK: - Artifacts (the diff and command logs the worker uploaded; BUILD_SPEC §11)
+
+    /// `GET /v1/tasks/{id}/artifacts` — owner-scoped metadata list.
+    public func artifacts(taskId: String) async throws -> [ArtifactMeta] {
+        try await request(.GET, "/v1/tasks/\(taskId)/artifacts", decode: [ArtifactMeta].self)
+    }
+
+    /// `GET /v1/tasks/{id}/artifacts/{artifact_id}` — the raw bytes, decoded as UTF-8 text.
+    /// Invalid byte sequences become U+FFFD replacement characters rather than failing, so a
+    /// patch with a stray binary hunk still renders.
+    public func artifactText(taskId: String, artifactId: String) async throws -> String {
+        let data = try await perform(.GET, "/v1/tasks/\(taskId)/artifacts/\(artifactId)",
+                                     authenticated: true, rawBody: nil, contentType: nil,
+                                     accept: "text/plain, text/x-diff, */*")
+        return String(decoding: data, as: UTF8.self)
+    }
+
     // MARK: - Approvals
 
     /// `GET /v1/approvals?status=pending` — this user's pending, unexpired approvals across tasks.

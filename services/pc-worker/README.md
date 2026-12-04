@@ -21,18 +21,26 @@ CodingResult schema). When this README and the contract disagree, the contract w
   never supply a path. Traversal, symlink escape, and out-of-root paths are rejected.
 - **Isolated branch per attempt:** `ai/task-<id>-a<attempt>`. The main branch/working
   tree is never touched, so an interrupted job leaves no half-applied effect. A retried
-  task gets a fresh branch; a `failed`/`canceled` attempt deletes its branch, while a
-  `completed` attempt keeps it (see "Branches" below).
+  task gets a fresh branch; the branch outlives the attempt only when `git_commit` was
+  granted and a worker-identity commit exists on it (see "Branches & artifacts").
+- **The evidence reaches the phone.** Before the result is posted, the worker uploads
+  the real patch (`kind=diff`, `patch.diff`, including untracked files) and one log per
+  executed command (`kind=log`, `<command_id>.log`); `CodingResult.artifacts` holds the
+  ids the backend returned, never placeholders.
 - **Every job ends in `POST …/result`.** Workspace/git preparation failures are
-  submitted as `failed` with the error; they never escape silently.
+  submitted as `failed` with the error; they never escape silently. A result the
+  backend cannot take after retries is spooled to `WORKER_SPOOL_DIR` and re-submitted
+  later under the same `Idempotency-Key`.
 - **Stop signals.** While a job runs the worker polls task state and stops on
   `canceled`, `expired` **and `failed`** (e.g. a rejected approval), stops when the
   local kill switch is engaged, and cancels the job after
   `WORKER_HEARTBEAT_FAILURES_TO_CANCEL` consecutive heartbeat failures (the lease is
   presumed lost and the backend re-queues the task). The runtime cap
   (`max_runtime_seconds` from the claim) kills the child process tree; nothing leaks.
-- **`git push`/commit are withheld** unless the capability is granted *and* a fresh
-  approval is signalled by the backend. This worker never auto-commits or auto-pushes.
+- **`git commit` only with the `git_commit` capability**, as `Assistant Worker
+  <worker@local>` (identity set per command with `-c`, never in global/repo config),
+  and `commit_created` is read back from git (`HEAD != base_head`), not assumed.
+  **`git push` is never performed** (Phase 5): `pushed` is always `false`.
 - **Secrets & production config are excluded** from model-readable context; the API key
   is read from the OS store / env and never enters a prompt, log, or commit.
 - **Repo content is untrusted** (possible prompt injection) and never widens tool scope.
@@ -50,8 +58,9 @@ services/pc-worker/
     __init__.py
     config.py               # env/.env settings; project map + command allowlist (worker-only)
     models.py               # enums + wire models (ClaimedTask, CodingResult, Event) + runtime (CodingJob, ProjectPolicy)
-    client.py               # typed httpx backend client; retries/backoff; idempotent result submit
-    main.py                 # run loop (register/heartbeat/long-poll/claim/execute/submit) + JobExecutor
+    client.py               # typed httpx backend client; retries/backoff; idempotent result submit; artifact upload
+    main.py                 # run loop (heartbeat/long-poll/claim/execute/upload/submit) + JobExecutor
+    spool.py                # local result spool: undeliverable results re-submitted with the same key
     pair.py                 # `python -m worker.pair <challenge>` pairing CLI
     adapters/
       base.py               # CodingAgent Protocol (BUILD_SPEC §6)
@@ -59,7 +68,7 @@ services/pc-worker/
       claude_agent_sdk.py   # real Tier-2 adapter (lazy import; STUB/UNVERIFIED entry points marked)
     execution/
       runner.py             # subprocess runner: runtime cap, process-tree kill, output cap
-      git_ops.py            # git via allowlist; worktree lifecycle; diff capture; gated commit/push
+      git_ops.py            # git via allowlist; worktree lifecycle; patch vs base_head; worker-identity commit
       workspace.py          # project→path resolution, isolated worktree, worker-owned run context
     security/
       allowlist.py          # command + git subcommand allowlists (push gated)
@@ -110,15 +119,41 @@ events to `POST /v1/tasks/{id}/events` and submitting to `POST /v1/tasks/{id}/re
 cap and reports `review_required` from the flag. With `CLAUDE_ADAPTER=mock` (the
 default) the whole loop runs **offline with no API key**.
 
-### Branches
+### Branches & artifacts (BUILD_SPEC §11)
 
-Each attempt runs on `ai/task-<id>-a<attempt>` in a throwaway worktree. On
-`failed`/`canceled` the worktree **and the branch** are removed so a retry starts clean.
-On `completed` the branch is kept (the diff is captured from the worktree index, not
-committed, so the branch points at the base commit) — this is deliberately conservative
-until Phase 3 adds artifact upload and a worker-identity commit; until then a kept
-branch is the only trace a completed attempt leaves locally. Delete them with
-`git branch -D ai/task-…` when you no longer want them.
+Each attempt runs on `ai/task-<id>-a<attempt>` in a throwaway worktree. When the job
+ends (any status) the worker:
+
+1. captures the patch against the attempt's base commit — `git add -A -N` (intent-to-add,
+   so untracked files appear as `new file` hunks) then `git diff <base_head>` — and the
+   changed-file list;
+2. with **`git_commit` granted** and something changed: `git add -A` + commit on the
+   branch as `Assistant Worker <worker@local>`, message `ai: task <id> attempt <n>`
+   (hooks and signing off). `commit_created` is then `HEAD != base_head`;
+3. uploads `POST /v1/tasks/{id}/artifacts?kind=diff&name=patch.diff` whenever
+   `files_changed` is non-empty, then `?kind=log&name=<command_id>.log` for every
+   command it ran (header line with argv/exit code/duration, then the captured
+   stdout+stderr; a repeated command id gets `-2`, `-3`, …). `CodingResult.artifacts`
+   lists the returned ids, diff first. `task.diff.ready` (payload `{artifact_id, files}`)
+   is emitted only once the diff is really fetchable;
+4. if an upload still fails after the client's retries, the result is submitted without
+   that artifact and `error` says so (`… not uploaded: …`) — an id is never invented;
+5. posts the result, then removes the worktree. The branch is **kept only when a commit
+   exists on it**; otherwise (edit_branch only, or nothing changed) it is deleted on every
+   terminal status and the uploaded `patch.diff` is the retained edit — re-apply it with
+   `git apply patch.diff`. Kept branches can be removed with `git branch -D ai/task-…`.
+
+`git push` never happens (`pushed` is always `false` until Phase 5).
+
+### Result spool
+
+If `POST …/result` fails after retries (backend down), the verified result and its
+`Idempotency-Key` are written to `WORKER_SPOOL_DIR/<task_id>-a<attempt>.json`
+(default `var/spool/` under `services/pc-worker/`, gitignored) and the worktree is
+cleaned up only after that write. At startup and at the start of every loop iteration
+the worker re-submits spooled results with the same key; the file is deleted on 2xx —
+or on 404/409, which mean the task is gone or already finalized. A 409/404 on the first
+submission is logged and not spooled.
 
 ## Test + lint
 
@@ -140,6 +175,8 @@ pytest                            # offline; uses a stub backend (no real server
 | (e2e)   | Mock adapter success / failure / timeout + full run loop | `tests/test_mock_e2e.py` |
 | (stop)  | `failed`/`expired` stop states, kill switch mid-run, heartbeat-loss cancel, `requires_review` | `tests/test_stop_states.py` |
 | (retry) | Branch per attempt, branch cleanup, prepare failure -> submitted `failed` | `tests/test_branch_per_attempt.py` |
+| (art)   | Real patch (tracked edits + untracked files, `git apply --check`), log per command, real artifact ids, `task.diff.ready` payload, upload failure noted, `git_commit` retention | `tests/test_artifacts.py` |
+| (spool) | Undeliverable result spooled and re-submitted with the same key; 404/409 drops | `tests/test_spool.py` |
 | (cap)   | Runtime cap / `CancelledError` kills the child tree; no tests run after cancel | `tests/test_runner_cancel.py` |
 | (pair)  | `worker.pair` CLI against the stub backend; token never printed | `tests/test_pair.py` |
 

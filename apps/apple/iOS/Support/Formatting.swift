@@ -51,6 +51,36 @@ extension TaskState {
     }
 }
 
+extension Capability {
+    var displayName: String {
+        switch self {
+        case .readRepo: return "Read repository"
+        case .editBranch: return "Edit on a branch"
+        case .runTests: return "Run tests"
+        case .runBuild: return "Run build"
+        case .formatCode: return "Format code"
+        case .gitCommit: return "Git commit"
+        case .gitPush: return "Git push"
+        case .networkAccess: return "Network access"
+        }
+    }
+
+    /// One-line explanation for the composer. git_commit/git_push are flagged as needing approval
+    /// (BUILD_SPEC §2/§11); the client never implies they are auto-granted.
+    var composerNote: String {
+        switch self {
+        case .readRepo: return "Required for any coding task."
+        case .editBranch: return "Edits are kept as the uploaded patch on a per-attempt branch."
+        case .runTests: return "Allowlisted test commands only; output is uploaded as a log."
+        case .runBuild: return "Allowlisted build commands only."
+        case .formatCode: return "Runs the project's formatter."
+        case .gitCommit: return "Needs approval. Commits stay on the PC; nothing is pushed."
+        case .gitPush: return "Needs a fresh approval each time. Not available until the approval loop ships."
+        case .networkAccess: return "Lets the worker reach the network during the task."
+        }
+    }
+}
+
 extension RiskClass {
     var displayName: String {
         switch self {

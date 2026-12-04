@@ -90,6 +90,38 @@ and `worker_token` for worker endpoints.
 - `POST /v1/tasks/{id}/result` honours `Idempotency-Key`: a repeat returns the
   same detail and stores nothing new.
 
+### Artifacts (the diff and command logs reach the phone)
+
+The worker uploads evidence **before** submitting the result; the result's
+`artifacts` list then carries the returned ids (diff first). The bytes are
+opaque to the backend: hashed, stored content-addressed under
+`var/blobs/<kind>/<sha256>`, never parsed.
+
+- `POST /v1/tasks/{id}/artifacts?kind=diff|log&name=<file>` — worker token;
+  the worker must be the one executing the task (else `403`). Raw request body
+  (`text/x-diff`, `text/plain` or `application/octet-stream`). Bodies larger
+  than `ARTIFACT_MAX_BYTES` (default 5 MB = 5242880) are a `413
+  payload_too_large` and nothing is stored; an unknown `kind` or a `name` that
+  is not a plain file name (`[A-Za-z0-9._-]`, no leading dot) is a `422`.
+  `name` defaults to `patch.diff` for a diff and `<kind>.txt` otherwise.
+  Returns `201` with `ArtifactMeta` (`id, task_id, kind, name, size,
+  content_hash, created_at`). Re-uploading identical bytes for the same task
+  and kind returns the existing artifact (same id, still `201`), so retries
+  are safe.
+- `GET /v1/tasks/{id}/artifacts` — device session of the owner, or the worker
+  executing the task. `[ArtifactMeta]` oldest first. The internal `result`
+  artifact (the stored result JSON, surfaced as `TaskDetail.result`) is never
+  listed. `TaskDetail.artifacts` carries the same list.
+- `GET /v1/tasks/{id}/artifacts/{artifact_id}` — same auth; returns the bytes
+  verbatim as `text/x-diff; charset=utf-8` (diff) or `text/plain;
+  charset=utf-8` (log) with `X-Content-Type-Options: nosniff`,
+  `Content-Disposition: inline; filename="<name>"` and `Cache-Control:
+  private, no-store`. An artifact of another task, an unknown id, or the
+  internal `result` kind is a `404`; another user's task is a `403`.
+
+Every upload is audit-logged (`artifact.upload` with kind/name/size, never
+content).
+
 ## Test
 
 ```powershell
@@ -120,7 +152,7 @@ app/
   providers/       ChatModel / SpeechToText / TextToSpeech adapters (mock default)
   audit/           append-only audit_events writer (redacted)
   blobs/           filesystem blob store (var/blobs/<kind>/<sha256>)
-tests/             pytest suite (AUTH/PAIR/JOB/APR/PRIV ids), offline
+tests/             pytest suite (AUTH/PAIR/JOB/APR/PRIV ids + phase2/artifacts), offline
 ```
 
 ## Security posture (enforced; see tests)

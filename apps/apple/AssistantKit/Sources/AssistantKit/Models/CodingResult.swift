@@ -66,9 +66,8 @@ public struct CodingResult: Codable, Sendable, Hashable {
         self.pushed = pushed; self.error = error
     }
 
-    /// Diff artifact ref (if the worker produced one), for the diff review screen.
-    public var diffArtifactRef: String? {
-        artifacts?.first { $0.hasPrefix("diff-ref:") }
-    }
+    /// `artifacts` holds the ids returned by `POST /v1/tasks/{id}/artifacts` (diff first, then
+    /// logs). The diff is identified via `TaskDetail.diffArtifact` (`ArtifactMeta.kind`), never by
+    /// a prefix on these ids.
     public var changedFileCount: Int { filesChanged?.count ?? 0 }
 }

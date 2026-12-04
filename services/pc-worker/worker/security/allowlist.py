@@ -112,11 +112,13 @@ def _validate_argv_git(args: list[str]) -> list[str]:
 
 
 def _first_subcommand(args: list[str]) -> str:
-    # Skip leading ``-C <path>`` / global flags to find the subcommand.
+    # Skip leading ``-C <path>`` / ``-c key=value`` / global flags to find the subcommand.
+    # ``-c`` is how the worker sets a per-command identity (user.name/user.email)
+    # without ever touching global or repo config.
     i = 0
     while i < len(args):
         a = args[i]
-        if a == "-C":
+        if a in {"-C", "-c"}:
             i += 2
             continue
         if a.startswith("-"):

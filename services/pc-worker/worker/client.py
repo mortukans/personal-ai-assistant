@@ -22,6 +22,7 @@ from worker.models import (
 )
 
 _RETRYABLE_STATUS = {429, 500, 502, 503, 504}
+ARTIFACT_KINDS = frozenset({"diff", "log"})
 
 
 class BackendError(RuntimeError):
@@ -81,6 +82,7 @@ class BackendClient:
         path: str,
         *,
         json: object | None = None,
+        content: bytes | None = None,
         params: dict | None = None,
         headers: dict | None = None,
         retry: bool = True,
@@ -91,7 +93,7 @@ class BackendClient:
             attempt += 1
             try:
                 resp = await self._client.request(
-                    method, path, json=json, params=params, headers=headers
+                    method, path, json=json, content=content, params=params, headers=headers
                 )
             except (httpx.TransportError, httpx.TimeoutException) as exc:
                 if not retry or attempt > self.max_retries:
@@ -164,6 +166,26 @@ class BackendClient:
             expected=(200,),
         )
         return TaskDetail.model_validate(resp.json())
+
+    async def upload_artifact(self, task_id: str, kind: str, name: str, data: bytes) -> dict:
+        """``POST /v1/tasks/{id}/artifacts?kind=…&name=…`` with the raw bytes.
+
+        Returns the ``ArtifactMeta`` dict (``id``, ``kind``, ``name``, ``size``, …).
+        Retried like every other call; the backend is content-addressed, so a retry
+        after a lost response yields the same artifact rather than a duplicate.
+        """
+        if kind not in ARTIFACT_KINDS:
+            raise ValueError(f"artifact kind must be one of {sorted(ARTIFACT_KINDS)}; got {kind!r}")
+        content_type = "text/x-diff" if kind == "diff" else "text/plain"
+        resp = await self._request(
+            "POST",
+            f"/v1/tasks/{task_id}/artifacts",
+            content=data,
+            params={"kind": kind, "name": name},
+            headers={"Content-Type": f"{content_type}; charset=utf-8"},
+            expected=(200, 201),
+        )
+        return resp.json()
 
     # -- pairing helpers (operator-initiated) --------------------------------
 

@@ -146,6 +146,25 @@ Canonical tables in `docs/DATA_MODEL.sql`. Backend uses **SQLite (WAL) via SQLMo
 - SSE on `GET /v1/tasks/{id}/events` stays open and tails new events (`id:` = sequence, heartbeat comment every ~15 s) until a terminal state. Clients still poll task detail as a fallback and refresh lists while visible.
 - `GET /v1/approvals?status=pending` lists the caller's pending, unexpired approvals across tasks; clients use it rather than opening every task.
 
+## 11. Phase 3 decisions (2026-12-04) — real coding tasks from the phone, with diffs
+
+**Artifacts (the evidence reaches the phone)**
+- `POST /v1/tasks/{id}/artifacts?kind=diff|log&name=…` (worker token, raw body, 5 MB cap, content-addressed in the blob store, `Artifact` row) → `ArtifactMeta`. `GET /v1/tasks/{id}/artifacts` lists metadata and `GET /v1/tasks/{id}/artifacts/{artifact_id}` returns the bytes; both owner-scoped. `TaskDetail.artifacts` carries the same metadata. Audio clips stay as they are.
+- The worker uploads, **before** `POST …/result`: the real patch (`kind=diff`, `name=patch.diff`, from `git diff` against `base_head` including untracked files) whenever anything changed, and each allowlisted command's captured output (`kind=log`, `name=<command_id>.log`). `CodingResult.artifacts` lists the returned ids (diff first). `task.diff.ready` payload is `{artifact_id, files}`. The fake `diff-ref:` placeholder is gone; clients identify the diff by `ArtifactMeta.kind`.
+- Uploads are retried; if an artifact still cannot be uploaded the result is submitted without it and `error` notes it (never a fabricated id).
+
+**Edit retention (capability-faithful)**
+- With `edit_branch` only, the edits are preserved as the uploaded patch (re-applyable with `git apply`); the per-attempt branch is deleted after upload and `commit_created` is `false`.
+- With `git_commit` granted, the worker commits the edits on the per-attempt branch as `Assistant Worker <worker@local>` with the task id in the message, keeps the branch, and reports `commit_created: true`. The commit never leaves the machine; `git_push` is still Phase 5. (Whether `git_commit` itself needs a fresh approval is decided with the approval loop in Phase 5; until then the backend grants it like any capability.)
+
+**Result delivery**
+- If `POST …/result` fails after the client's retries, the worker spools the result JSON locally (`var/spool/<task_id>-a<attempt>.json`) and re-submits it with the same `Idempotency-Key` at the start of later loop iterations; the worktree is cleaned up only after a 2xx or a spool write.
+
+**iOS**
+- A "New task" composer: instruction, project picker (`GET /v1/projects`; the worker is the project's), capability toggles (default `read_repo`, `edit_branch`, `run_tests`), runtime cap, `requires_review` → `POST /v1/tasks` with a fresh `client_request_id`. Entry points on Tasks and Home. "Add project" on Projects: display name, worker picker (`GET /v1/workers`), `path_key` → `POST /v1/projects`, with copy explaining the worker maps `path_key` locally in `WORKER_PROJECTS`.
+- Retry re-submits with the original `project_id`, `worker_id`, capabilities and runtime cap.
+- Diff review fetches the `kind == diff` artifact and renders it (monospaced, +/- tinted, file headers), with each log artifact viewable; the file-level summary stays. No artifact → the screen says so instead of hiding the button.
+
 ## 9. Test IDs the suite must cover (from blueprint §14)
 
 AUTH-01/02/03, PAIR-01, JOB-01..04, CODE-01..05, APR-01/02, VOICE-01..03, WATCH-01..03, PUSH-01, PRIV-01/02, UPDATE-01. Backend+worker own the server-side ones; Apple owns the client-side UI-state ones.

@@ -66,6 +66,8 @@ class Workspace:
     cancel_event: asyncio.Event = field(default_factory=asyncio.Event)
     cancel_reason: str | None = None
     _recorded: list[TestResult] = field(default_factory=list)
+    # Every allowlisted command run, with its captured output (uploaded as a log artifact).
+    _runs: list[RunResult] = field(default_factory=list)
 
     # -- adapter-facing surface ---------------------------------------------
 
@@ -115,6 +117,7 @@ class Workspace:
                 exit_code=result.exit_code,
             )
         )
+        self._runs.append(result)
         return result
 
     # -- worker-owned evidence ----------------------------------------------
@@ -123,8 +126,29 @@ class Workspace:
     def recorded_results(self) -> list[TestResult]:
         return list(self._recorded)
 
+    @property
+    def recorded_runs(self) -> list[RunResult]:
+        """The executed commands, in order, with their captured stdout+stderr."""
+        return list(self._runs)
+
     def capture_diff(self) -> DiffCapture:
-        return self._git.capture_diff(self.worktree_path)
+        """The real patch against ``base_head`` (untracked files included)."""
+        return self._git.capture_diff(self.worktree_path, self.base_head)
+
+    def commit_as_worker(self, message: str) -> bool:
+        """Commit the worktree's changes on the per-attempt branch (git_commit required).
+
+        Returns whether a commit now exists on the branch — taken from evidence
+        (``HEAD != base_head``), never from intent.
+        """
+        if not self.policy.allows(Capability.GIT_COMMIT):
+            raise WorkspaceError("git_commit capability not granted; refusing to commit")
+        self._git.commit(self.worktree_path, message, authorized=True)
+        return self.has_commit()
+
+    def has_commit(self) -> bool:
+        """Evidence that the branch moved past ``base_head``."""
+        return self._git.rev_parse_head(self.worktree_path) != self.base_head
 
     def request_cancel(self, reason: str = "canceled") -> None:
         if self.cancel_reason is None:
@@ -206,13 +230,11 @@ class WorkspaceManager:
     def cleanup(self, workspace: Workspace, *, keep_branch: bool = False) -> None:
         """Tear down the worktree.
 
-        ``keep_branch=True`` (used for a ``completed`` attempt) leaves the
-        ``ai/task-…`` branch in the repo so the edits survive the worktree removal;
-        the diff is captured on the branch's index, not committed, so the branch
-        points at ``base_head`` and the staged changes live only in the worktree —
-        until Phase 3 adds artifact upload (and a worker-identity commit) this is
-        the only trace a completed attempt leaves. Failed/canceled attempts delete
-        the branch so a retry starts clean.
+        ``keep_branch=True`` is used only when a worker-identity commit exists on the
+        ``ai/task-…`` branch (``git_commit`` granted, BUILD_SPEC §11): the branch is
+        the retained edit. Otherwise the branch is deleted on every terminal status —
+        the edits are preserved as the uploaded ``patch.diff`` artifact instead, and a
+        retry starts clean.
         """
         try:
             self.git.remove_worktree(
