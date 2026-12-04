@@ -26,14 +26,13 @@ final class StubTransport: Transport, @unchecked Sendable {
     }
 
     func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
-        lock.lock()
-        requests.append(request)
-        let scripted = handler?(request)
-        let response: Response
-        if let scripted { response = scripted }
-        else if !queue.isEmpty { response = queue.removeFirst() }
-        else { lock.unlock(); throw APIError.transport("StubTransport: no response queued") }
-        lock.unlock()
+        // Scoped locking: manual lock()/unlock() is rejected in async contexts by Swift 6.2+.
+        let response: Response = try lock.withLock {
+            requests.append(request)
+            if let scripted = handler?(request) { return scripted }
+            if !queue.isEmpty { return queue.removeFirst() }
+            throw APIError.transport("StubTransport: no response queued")
+        }
         let http = HTTPURLResponse(url: request.url!, statusCode: response.status,
                                    httpVersion: "HTTP/1.1", headerFields: nil)!
         return (response.body, http)

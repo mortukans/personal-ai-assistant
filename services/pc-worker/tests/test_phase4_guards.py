@@ -371,9 +371,9 @@ def test_default_worktree_dir_falls_back_when_too_long(monkeypatch, tmp_path: Pa
     from worker import config as cfg
 
     monkeypatch.setattr(cfg, "WORKER_DIR", tmp_path / ("x" * 150))
-    monkeypatch.setattr(cfg.os, "name", "nt")
+    monkeypatch.setattr(cfg, "_IS_WINDOWS", True)   # never patch os.name: pathlib keys off it
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "la"))
     assert cfg.default_worktree_dir() == tmp_path / "la" / "assistant-worker" / "worktrees"
-    short = Path("C:/w/pc-worker") if os.name == "nt" else Path("/w/pc-worker")
+    short = Path(tmp_path.anchor) / "w" / "pc-worker"   # short on both platforms
     monkeypatch.setattr(cfg, "WORKER_DIR", short)
     assert cfg.default_worktree_dir() == short / "var" / "worktrees"
