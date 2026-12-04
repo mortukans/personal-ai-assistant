@@ -91,13 +91,17 @@ class MockCodingAgent:
             # test command once we have been told to stop.
             return self._canceled(job)
 
-        result = await job.workspace.run_command(MOCK_TEST_COMMAND_ID)
-        passed, failed = (1, 0) if result.ok else (0, 1)
-        await emit(
-            WorkerEvent(EventType.TEST_RUN_COMPLETED, {"passed": passed, "failed": failed})
-        )
+        tests_ok = True
+        if job.workspace.may_run_commands():
+            result = await job.workspace.run_command(MOCK_TEST_COMMAND_ID)
+            tests_ok = result.ok
+            passed, failed = (1, 0) if result.ok else (0, 1)
+            await emit(
+                WorkerEvent(EventType.TEST_RUN_COMPLETED, {"passed": passed, "failed": failed})
+            )
+        # else: run_tests/run_build not granted — the workspace would refuse the run.
 
-        status = ResultStatus.FAILED if failing or not result.ok else ResultStatus.COMPLETED
+        status = ResultStatus.FAILED if failing or not tests_ok else ResultStatus.COMPLETED
         summary = (
             "mock: analyzed repo (read-only), tests run"
             if not can_edit

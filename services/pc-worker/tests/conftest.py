@@ -74,8 +74,9 @@ def build_settings(repo: RepoInfo, commands: dict[str, list[str]] | None = None)
         project_commands={repo.path_key: dict(commands or {})},
         poll_timeout_seconds=1,
         heartbeat_seconds=1,
-        # Never spool into the real var/spool from tests.
+        # Never spool into the real var/spool, nor build worktrees in var/worktrees, from tests.
         spool_dir=str(repo.root.parent / "spool"),
+        worktree_dir=str(repo.root.parent / "worktrees"),
     )
 
 

@@ -58,3 +58,28 @@ python -m worker.main
 Run `python -m app.cli pair-code` again (or `--worker` for a PC challenge). Devices can be listed
 and revoked with `python -m app.cli list-devices` / `revoke-device <id>`, or from the phone's
 Connections screen.
+
+## Enabling real Claude on the PC (Phase 4)
+
+Until this is done the worker runs the deterministic **mock** adapter (no credentials, trivial edits).
+To let the worker run real coding tasks with Claude, on the PC:
+
+```powershell
+cd services/pc-worker
+pip install -e ".[claude]"        # installs claude-agent-sdk (pinned >=0.2.189,<0.3; the wheel bundles the Claude Code CLI)
+```
+
+Then in `services/pc-worker/.env` set:
+
+```
+CLAUDE_ADAPTER=claude_agent_sdk
+ANTHROPIC_API_KEY=sk-ant-...      # an Anthropic Console API key. A claude.ai subscription login is NOT a permitted way to run the SDK.
+```
+
+and restart the worker (`python -m worker.main`). What Claude may do is governed by `BUILD_SPEC.md` §12: it works only inside the task's
+worktree, can run only the project's allowlisted commands, cannot push, commit (unless `git_commit` is granted), reach the network
+(unless `network_access` is granted) or read secret files, never sees the worker's tokens, and every tool use shows up on the phone's
+task timeline. Spend is capped per task (`WORKER_CLAUDE_MAX_TURNS`, `WORKER_CLAUDE_MAX_BUDGET_USD`) on top of the runtime cap.
+
+Start with the disposable demo repo and a small instruction; point `WORKER_PROJECTS` at a real repo only once you have watched a
+few runs. Never give the worker a repository that contains production secrets.

@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import os
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -19,8 +20,8 @@ from worker.adapters import build_adapter
 from worker.adapters.base import CodingAgent
 from worker.adapters.mock import detect_mode
 from worker.client import BackendClient, BackendError
-from worker.config import Settings, load_settings
-from worker.execution.git_ops import DiffCapture, GitError
+from worker.config import Settings, load_settings, resolve_project_commands
+from worker.execution.git_ops import DiffCapture, GitError, RefSnapshot
 from worker.execution.runner import RunResult
 from worker.execution.workspace import Workspace, WorkspaceError, WorkspaceManager
 from worker.models import (
@@ -36,6 +37,7 @@ from worker.models import (
     WorkerEvent,
 )
 from worker.security.killswitch import KillSwitch
+from worker.security.secrets import scrub_secret_env
 from worker.spool import ResultSpool, resubmit_spooled
 
 log = logging.getLogger("pc_worker")
@@ -92,6 +94,33 @@ def _join_notes(error: str | None, notes: list[str]) -> str | None:
     return "; ".join(parts) if parts else None
 
 
+def audit_git_evidence(
+    pre: RefSnapshot, post: RefSnapshot, granted: frozenset[Capability]
+) -> tuple[str | None, bool]:
+    """Compare the before/after ref snapshots (BUILD_SPEC §12, "evidence over intent").
+
+    Returns ``(failure_reason, pushed)``. A commit on the attempt branch without
+    ``git_commit`` granted is an "unauthorized commit"; any remote ref that moved,
+    appeared or vanished is an "unauthorized push" (nothing in Phase 4 may push).
+    ``pushed`` is true iff a remote ref changed — evidence, never the model's claim.
+    """
+    reasons: list[str] = []
+    if post.head != pre.head and Capability.GIT_COMMIT not in granted:
+        reasons.append(
+            f"unauthorized commit: HEAD moved {pre.head[:12]} -> {post.head[:12]} "
+            "without the git_commit capability"
+        )
+    moved = sorted(
+        name
+        for name in set(pre.remote_refs) | set(post.remote_refs)
+        if pre.remote_refs.get(name) != post.remote_refs.get(name)
+    )
+    pushed = bool(moved)
+    if moved:
+        reasons.append(f"unauthorized push: remote ref(s) changed: {', '.join(moved)}")
+    return ("; ".join(reasons) if reasons else None), pushed
+
+
 def format_command_log(run: RunResult) -> bytes:
     """The log artifact for one allowlisted command: a short header + captured output."""
     flags = []
@@ -134,7 +163,13 @@ class JobExecutor:
     def _make_adapter(self) -> CodingAgent:
         if self.adapter_factory is not None:
             return self.adapter_factory()
-        return build_adapter(self.settings.claude_adapter, model=self.settings.claude_model)
+        return build_adapter(
+            self.settings.claude_adapter,
+            model=self.settings.claude_model,
+            api_key=self.settings.anthropic_api_key,
+            max_turns=self.settings.claude_max_turns,
+            max_budget_usd=self.settings.claude_max_budget_usd,
+        )
 
     def _resolve_commands(self, claimed: ClaimedTask) -> dict[str, list[str]]:
         key = claimed.path_key or claimed.project_id or ""
@@ -233,6 +268,8 @@ class JobExecutor:
                 workspace=workspace,
             )
 
+            # Evidence over intent (BUILD_SPEC §12): HEAD + remote refs before the run.
+            pre_refs = workspace.snapshot_refs()
             poller = asyncio.ensure_future(self._poll_for_cancel(claimed.id, workspace, adapter))
             try:
                 proposal = await asyncio.wait_for(
@@ -253,8 +290,16 @@ class JobExecutor:
                 with contextlib.suppress(asyncio.CancelledError):
                     await poller
 
+            # ...and after: an unauthorized commit or any moved remote ref fails the task.
+            post_refs = workspace.snapshot_refs()
+            audit_error, pushed = audit_git_evidence(pre_refs, post_refs, granted)
+            if audit_error is not None:
+                log.error("task %s: %s", claimed.id, audit_error)
+                adapter_error = _join_notes(adapter_error, [audit_error])
+
             diff = workspace.capture_diff()
             result = self._verify(claimed, workspace, policy, proposal, adapter_error, diff)
+            result.pushed = pushed
             # Edit retention (BUILD_SPEC §11): commit on the branch only with git_commit.
             notes = self._retain_edits(claimed, workspace, granted, result)
             # Evidence reaches the phone BEFORE the result that references it.
@@ -297,9 +342,14 @@ class JobExecutor:
 
         ``commit_created`` is always taken from evidence (``HEAD != base_head``),
         never from intent. Returns notes for ``error`` (a failed commit attempt).
+        ``pushed`` was already derived from the remote-ref snapshots; it is left alone.
         """
         notes: list[str] = []
-        if Capability.GIT_COMMIT in granted and result.files_changed:
+        if (
+            Capability.GIT_COMMIT in granted
+            and result.files_changed
+            and result.status is not ResultStatus.FAILED
+        ):
             message = f"ai: task {claimed.id} attempt {claimed.attempt}"
             try:
                 workspace.commit_as_worker(message)
@@ -311,7 +361,6 @@ class JobExecutor:
         except GitError as exc:
             log.warning("could not read HEAD of %s: %s", workspace.worktree_path, exc)
             result.commit_created = False
-        result.pushed = False  # git_push is Phase 5; nothing here ever pushes
         return notes
 
     async def _upload_artifacts(
@@ -428,7 +477,7 @@ class JobExecutor:
             review_required=policy.requires_review,
             artifacts=[],  # real ids only; set by _upload_artifacts
             commit_created=False,  # set from git evidence by _retain_edits
-            pushed=False,  # git_push is Phase 5
+            pushed=False,  # set from the remote-ref snapshots by execute()
             error=error,
         )
 
@@ -577,14 +626,35 @@ class Worker:
                 log.exception("job %s failed unexpectedly", claimed.id)
 
 
+def startup_settings(
+    environ: dict[str, str] | None = None,
+    dotenv_path: str | os.PathLike[str] | None = ".env",
+) -> Settings:
+    """Load settings, then make the process safe to spawn children from (BUILD_SPEC §12).
+
+    1. settings into memory (``.env`` + environment);
+    2. every secret-hinted variable is removed from ``os.environ`` — tokens and keys
+       live only in :class:`Settings` from here on, and the SDK gets the API key back
+       through ``ClaudeAgentOptions(env=...)`` alone;
+    3. every allowlisted executable is resolved to an absolute path, or the worker
+       refuses to start (``SystemExit``).
+    """
+    settings = load_settings(environ=environ, dotenv_path=dotenv_path)
+    removed = scrub_secret_env(os.environ)
+    if removed:
+        log.info("scrubbed %d secret-hinted environment variable(s) from the process", len(removed))
+    if not settings.worker_token or not settings.worker_id:
+        raise SystemExit(f"WORKER_TOKEN and WORKER_ID are not set; {PAIR_HINT}.")
+    resolve_project_commands(settings)  # raises SystemExit with a clear message
+    return settings
+
+
 def main() -> None:
     logging.basicConfig(
         level=logging.INFO,
         format='{"level":"%(levelname)s","logger":"%(name)s","msg":"%(message)s"}',
     )
-    settings = load_settings()
-    if not settings.worker_token or not settings.worker_id:
-        raise SystemExit(f"WORKER_TOKEN and WORKER_ID are not set; {PAIR_HINT}.")
+    settings = startup_settings()
     worker = Worker(settings)
     try:
         asyncio.run(worker.run())

@@ -28,6 +28,37 @@ class DiffCapture:
     diff_text: str
 
 
+@dataclass(slots=True, frozen=True)
+class RefSnapshot:
+    """``HEAD`` of the worktree plus every ``refs/remotes/*`` tip of the repo.
+
+    Taken before and after the adapter runs; the comparison is the only source of
+    ``commit_created`` / ``pushed`` and of the "unauthorized commit/push" failures.
+    """
+
+    head: str
+    remote_refs: dict[str, str]
+
+
+def exclude_pathspecs(patterns: list[str] | tuple[str, ...]) -> list[str]:
+    """Turn ``WORKER_DIFF_EXCLUDES`` patterns into git ``:(exclude,glob)`` pathspecs.
+
+    A trailing ``/`` marks a directory (``name/**``). Every pattern is emitted both at
+    the top level and at any depth (``**/pattern``) so nested caches are excluded too.
+    """
+    specs: list[str] = []
+    for raw in patterns:
+        pattern = raw.strip().replace("\\", "/").lstrip("/")
+        if not pattern:
+            continue
+        if pattern.endswith("/"):
+            pattern = pattern.rstrip("/") + "/**"
+        specs.append(f":(exclude,glob){pattern}")
+        if not pattern.startswith("**/"):
+            specs.append(f":(exclude,glob)**/{pattern}")
+    return specs
+
+
 class GitOps:
     """Thin, allowlisted wrapper around the ``git`` CLI."""
 
@@ -68,6 +99,21 @@ class GitOps:
     def is_clean(self, repo: str) -> bool:
         return self.status_porcelain(repo).strip() == ""
 
+    def remote_refs(self, repo: str) -> dict[str, str]:
+        """``refs/remotes/*`` -> object name. Empty when the repo has no remotes."""
+        out = self._run(
+            ["-C", repo, "for-each-ref", "--format=%(refname) %(objectname)", "refs/remotes"]
+        )
+        refs: dict[str, str] = {}
+        for line in out.splitlines():
+            name, _, sha = line.strip().partition(" ")
+            if name and sha:
+                refs[name] = sha
+        return refs
+
+    def snapshot_refs(self, worktree: str, repo: str) -> RefSnapshot:
+        return RefSnapshot(head=self.rev_parse_head(worktree), remote_refs=self.remote_refs(repo))
+
     # -- worktree lifecycle --------------------------------------------------
 
     def add_worktree(self, repo: str, worktree_path: str, branch: str, base: str = "HEAD") -> None:
@@ -102,18 +148,26 @@ class GitOps:
     def stage_all(self, worktree: str) -> None:
         self._run(["-C", worktree, "add", "-A"])
 
-    def capture_diff(self, worktree: str, base_head: str = "HEAD") -> DiffCapture:
+    def capture_diff(
+        self,
+        worktree: str,
+        base_head: str = "HEAD",
+        excludes: list[str] | tuple[str, ...] = (),
+    ) -> DiffCapture:
         """Capture the real unified patch against ``base_head`` + the changed file list.
 
         Untracked files are registered as intent-to-add (``git add -A -N``) so they
         appear in the patch as ``new file`` hunks; the patch is therefore complete and
         re-applyable with ``git apply``. Intent-to-add only touches the worktree's
         index — it creates no commit, so no ``git_write`` effect occurs (BUILD_SPEC §7).
+        ``excludes`` (tool caches such as ``.pytest_cache/``) are applied as pathspec
+        excludes to both the intent-to-add and the diff, so they never enter the patch.
         """
-        self._run(["-C", worktree, "add", "-A", "-N"])
-        names = self._run(["-C", worktree, "diff", "--name-only", base_head, "--"])
+        pathspec = [".", *exclude_pathspecs(excludes)]
+        self._run(["-C", worktree, "add", "-A", "-N", "--", *pathspec])
+        names = self._run(["-C", worktree, "diff", "--name-only", base_head, "--", *pathspec])
         changed = [line.strip() for line in names.splitlines() if line.strip()]
-        diff_text = self._run(["-C", worktree, "diff", "--no-color", base_head, "--"])
+        diff_text = self._run(["-C", worktree, "diff", "--no-color", base_head, "--", *pathspec])
         return DiffCapture(changed_files=changed, diff_text=diff_text)
 
     # -- gated write operations ---------------------------------------------

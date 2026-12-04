@@ -40,9 +40,25 @@ CodingResult schema). When this README and the contract disagree, the contract w
 - **`git commit` only with the `git_commit` capability**, as `Assistant Worker
   <worker@local>` (identity set per command with `-c`, never in global/repo config),
   and `commit_created` is read back from git (`HEAD != base_head`), not assumed.
-  **`git push` is never performed** (Phase 5): `pushed` is always `false`.
-- **Secrets & production config are excluded** from model-readable context; the API key
-  is read from the OS store / env and never enters a prompt, log, or commit.
+  **`git push` is never performed by the worker** (Phase 5).
+- **Evidence over intent (BUILD_SPEC §12).** `HEAD` and every `refs/remotes/*` tip are
+  snapshotted before and after the adapter runs. A commit without `git_commit`
+  granted fails the task (`unauthorized commit`); any moved remote ref fails it
+  (`unauthorized push`). `commit_created` and `pushed` come only from these snapshots.
+- **`run_tests`/`run_build` are enforced in `Workspace.run_command`**; allowlisted
+  executables are resolved to absolute paths at startup (bare `python` → the worker's
+  own interpreter, `python -I`) and the worker refuses to start if one is missing.
+- **Secrets & production config are excluded** from model-readable context. At startup
+  the worker loads its settings and then scrubs every secret-hinted variable
+  (`*TOKEN*`, `*SECRET*`, `*PASSWORD*`, `*PASSWD*`, `*API_KEY*`, `*APIKEY*`,
+  `*CREDENTIAL*`, `*PRIVATE_KEY*`, `AWS_*`, `GH_*`, `GITHUB_*`, `ANTHROPIC*`) from its
+  own environment, so no child process or the Claude CLI inherits them. The API key is
+  handed to the SDK only via `ClaudeAgentOptions(env=...)` and never enters a prompt,
+  log, event or commit.
+- **Worktrees live under `WORKER_WORKTREE_DIR`** (default `var/worktrees/` under the
+  worker, or `%LOCALAPPDATA%\assistant-worker\worktrees` when the checkout is so deep that
+  Git for Windows would refuse the path), a directory the worker owns, never `%TEMP%`:
+  the confinement root for the model.
 - **Repo content is untrusted** (possible prompt injection) and never widens tool scope.
 - **Local kill switch:** set `WORKER_KILLSWITCH=1` or create `WORKER_KILLSWITCH_FILE`
   to stop the worker claiming/running any job.
@@ -65,7 +81,7 @@ services/pc-worker/
     adapters/
       base.py               # CodingAgent Protocol (BUILD_SPEC §6)
       mock.py               # DEFAULT deterministic adapter: success | failure | timeout
-      claude_agent_sdk.py   # real Tier-2 adapter (lazy import; STUB/UNVERIFIED entry points marked)
+      claude_agent_sdk.py   # real Tier-2 adapter (lazy import; confined via tools + PreToolUse hook)
     execution/
       runner.py             # subprocess runner: runtime cap, process-tree kill, output cap
       git_ops.py            # git via allowlist; worktree lifecycle; patch vs base_head; worker-identity commit
@@ -75,7 +91,7 @@ services/pc-worker/
       paths.py              # traversal / symlink-escape / root validation
       secrets.py            # secret & production-config exclusion
       killswitch.py         # local kill switch
-  tests/                    # offline pytest suite (stub backend via httpx MockTransport)
+  tests/                    # offline pytest suite (stub backend via httpx MockTransport, fake claude_agent_sdk)
 ```
 
 ## Install
@@ -126,7 +142,9 @@ ends (any status) the worker:
 
 1. captures the patch against the attempt's base commit — `git add -A -N` (intent-to-add,
    so untracked files appear as `new file` hunks) then `git diff <base_head>` — and the
-   changed-file list;
+   changed-file list. Tool caches (`WORKER_DIFF_EXCLUDES`, default `.pytest_cache/`,
+   `__pycache__/`, `*.pyc`, `.mypy_cache/`, `.ruff_cache/`, `node_modules/`,
+   `.DS_Store`) are excluded via git pathspecs and never enter the patch;
 2. with **`git_commit` granted** and something changed: `git add -A` + commit on the
    branch as `Assistant Worker <worker@local>`, message `ai: task <id> attempt <n>`
    (hooks and signing off). `commit_created` is then `HEAD != base_head`;
@@ -143,7 +161,9 @@ ends (any status) the worker:
    terminal status and the uploaded `patch.diff` is the retained edit — re-apply it with
    `git apply patch.diff`. Kept branches can be removed with `git branch -D ai/task-…`.
 
-`git push` never happens (`pushed` is always `false` until Phase 5).
+The worker never pushes (Phase 5). `pushed` is nevertheless evidence-based: it is
+`true` only if a `refs/remotes/*` tip changed during the run — which also fails the
+task as an unauthorized push.
 
 ### Result spool
 
@@ -179,6 +199,8 @@ pytest                            # offline; uses a stub backend (no real server
 | (spool) | Undeliverable result spooled and re-submitted with the same key; 404/409 drops | `tests/test_spool.py` |
 | (cap)   | Runtime cap / `CancelledError` kills the child tree; no tests run after cancel | `tests/test_runner_cancel.py` |
 | (pair)  | `worker.pair` CLI against the stub backend; token never printed | `tests/test_pair.py` |
+| (sdk)   | Real adapter against a fake `claude_agent_sdk`: exact `ClaudeAgentOptions`, hook decision table (allowlisted command allowed; `git push`, unlisted Bash, `..\..\.env`, absolute path outside the worktree, symlink escape, `WebFetch` without `network_access` denied), error `ResultMessage` → `failed` with no tests run, worker-requested interrupt → `canceled`, `interrupt()` before teardown, progress events | `tests/test_claude_sdk_adapter.py` |
+| (guard) | Startup env scrub, absolute executables / refuse to start, `run_tests`/`run_build` enforced, worktree under `WORKER_WORKTREE_DIR`, caches excluded from the patch, unauthorized commit / push → `failed` | `tests/test_phase4_guards.py` |
 
 Plus allowlist, client retry/idempotency/long-poll, config, kill-switch, and adapter-factory units.
 
@@ -192,12 +214,66 @@ Plus allowlist, client retry/idempotency/long-poll, config, kill-switch, and ada
   `WORKER_MOCK_MODE=success|failure|timeout` to force one mode and ignore the
   instruction. After `cancel()` the mock never starts the test command.
 - **`claude_agent_sdk`** — the real `claude-agent-sdk` package (Claude Code as a
-  library, built-in Read/Write/Edit/Bash tools). Imported lazily; needs the `claude`
-  extra and an API key in the OS store / `ANTHROPIC_API_KEY`. Default model
-  `claude-opus-5-5`. **The SDK entry points are marked `# STUB:` / `# UNVERIFIED:` and
-  must be confirmed against the pinned package version** — see
-  `worker/adapters/claude_agent_sdk.py`. Even with the real adapter, the worker (not the
-  model) runs the authoritative tests and captures the git diff.
+  library), pinned `>=0.2.189,<0.3` and verified against the SDK reference
+  (`ClaudeSDKClient`, `ClaudeAgentOptions`, `ResultMessage`, `PreToolUse` hooks).
+  Imported lazily. Even with the real adapter, the worker (not the model) runs the
+  authoritative tests and captures the git diff.
+
+### Enabling the real adapter (BUILD_SPEC §12)
+
+```powershell
+pip install -e ".[dev,claude]"
+# .env:
+#   CLAUDE_ADAPTER=claude_agent_sdk
+#   ANTHROPIC_API_KEY=sk-ant-...
+#   CLAUDE_MODEL=claude-opus-5-5          # optional
+#   WORKER_CLAUDE_MAX_TURNS=40            # optional
+#   WORKER_CLAUDE_MAX_BUDGET_USD=2.0      # optional
+```
+
+**API key only.** A claude.ai subscription login is not a permitted way to run the SDK
+here. The key is read from `.env`/the environment (dev; OS credential store later),
+scrubbed from the process environment at startup, and handed to the SDK solely through
+`ClaudeAgentOptions(env={"ANTHROPIC_API_KEY": ...})`. PyPI wheels bundle the Claude
+Code binary; a source install (e.g. ARM64 Windows) needs the `claude` CLI on `PATH`
+(or `cli_path`).
+
+How a run is confined — the SDK is started with:
+
+- `cwd` = the task's worktree; `setting_sources=[]` (no CLAUDE.md, settings, hooks or
+  MCP servers from the repo or the user); `permission_mode="default"`;
+  `system_prompt={"type": "preset", "preset": "claude_code", "append": <framing>}`
+  where the framing holds only the instruction, the branch name and the allowlisted
+  command ids — never a token or the project map;
+- an explicit, restricting `tools=[...]`: `Read, Glob, Grep` always; `Edit, Write,
+  MultiEdit, NotebookEdit` only with `edit_branch`/`format_code`; `Bash` only when the
+  project has allowlisted commands **and** `run_tests`/`run_build` is granted;
+  `WebFetch`/`WebSearch` only with `network_access`;
+- `allowed_tools` (which pre-approves, never restricts) holds only scoped rules for
+  the allowlisted commands, e.g. `Bash(python -m pytest -q *)` — nothing is
+  pre-approved by bare tool name;
+- `disallowed_tools`: `Bash(git push*)`, `Bash(git commit*)`, `Bash(git remote*)`,
+  `Bash(curl *)`, `Bash(wget *)`, `Bash(Invoke-WebRequest *)`, `Bash(ssh *)`,
+  `Bash(scp *)`, `Bash(rm -rf *)`, plus `Read(...)`/`Edit(...)` rules for `.env`,
+  `.env.*`, `secrets/**`, `*.pem`, `*.key`, `*.p12`, `*.p8` (and `WebFetch`,
+  `WebSearch` without `network_access`);
+- `max_turns` / `max_budget_usd` from `WORKER_CLAUDE_MAX_TURNS` /
+  `WORKER_CLAUDE_MAX_BUDGET_USD`; the task's runtime cap still applies;
+- a **`PreToolUse` hook, the authority**, which allows or denies every tool call: a
+  `Bash` command is allowed only if it has no shell operators and its argv (parsed with
+  `shlex`) is prefixed by an allowlisted command's argv (`python -m pytest -q tests/x`
+  matches `["python","-m","pytest","-q"]`); a `Read/Edit/Write/MultiEdit/NotebookEdit/
+  Glob/Grep` path must resolve inside the worktree (symlinks resolved) and must not
+  match the secret globs; any tool outside the explicit list is denied. Every decision
+  is reported as a throttled `task.progress` event `{tool, path?, denied?, reason?}` —
+  no file contents, no command output.
+
+Truthful results: the `ResultMessage` is captured; `is_error` or `subtype !=
+"success"` makes the task `failed` with `error = <subtype>` (e.g. `error_max_turns`)
+and no allowlisted test is run. An interrupt the worker requested (cancel, kill
+switch, runtime cap) ends as `canceled`. Cancel sends `interrupt()` while the client is
+alive, then `disconnect()`, then a best-effort kill of the CLI process tree
+(`taskkill /T /F` on the transport's pid when discoverable).
 
 ## Per-project command allowlist
 

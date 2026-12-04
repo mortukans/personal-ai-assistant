@@ -165,6 +165,35 @@ Canonical tables in `docs/DATA_MODEL.sql`. Backend uses **SQLite (WAL) via SQLMo
 - Retry re-submits with the original `project_id`, `worker_id`, capabilities and runtime cap.
 - Diff review fetches the `kind == diff` artifact and renders it (monospaced, +/- tinted, file headers), with each log artifact viewable; the file-level summary stays. No artifact → the screen says so instead of hiding the button.
 
+## 12. Phase 4 decisions (2026-12-04) — real Claude, safely
+
+The real adapter uses the **Claude Agent SDK** (`claude-agent-sdk`, pinned `>=0.2.189,<0.3`) — Claude Code as a library. These rules are binding; the mock adapter is unaffected.
+
+**What Claude may touch**
+- The SDK is started with `cwd` = the task's worktree, `setting_sources=[]` (no CLAUDE.md, settings or MCP servers from the repo or the user), `system_prompt={"type":"preset","preset":"claude_code","append": <task framing>}`, `permission_mode="default"`, and an explicit `tools=[...]` list: `Read, Glob, Grep` always; `Edit, Write, MultiEdit, NotebookEdit` only with `edit_branch`/`format_code`; `Bash` only when the project has allowlisted commands and `run_tests`/`run_build` is granted; `WebFetch`/`WebSearch` only with `network_access`.
+- `allowed_tools` (which PRE-APPROVES, never restricts) is used only for scoped rules derived from the project's allowlisted commands (e.g. `Bash(python -m pytest *)`). Nothing is pre-approved by bare tool name.
+- `disallowed_tools` always includes `Bash(git push*)`, `Bash(git commit*)`, `Bash(git remote*)`, `Bash(curl *)`, `Bash(wget *)`, `Bash(Invoke-WebRequest *)`, `Bash(ssh *)`, `Bash(scp *)`, `Bash(rm -rf *)`, and reads/edits of secret paths (`.env`, `.env.*`, `secrets/**`, `*.pem`, `*.key`, `*.p12`, `*.p8`).
+- A `PreToolUse` hook is the authority: it **denies** any `Bash` command whose argv prefix is not one of the project's allowlisted commands; any `Read/Edit/Write/Glob/Grep/MultiEdit/NotebookEdit` whose `file_path`/`path` does not resolve inside the worktree (symlinks resolved) or that matches the secret globs; and any tool not in the explicit list. Deny reasons are logged (no content) and surfaced in `task.progress`.
+- Worktrees live under the worker's own `var/worktrees/` (configurable via `WORKER_WORKTREE_DIR`), so the confinement root is a path the worker owns, not `%TEMP%`. On Windows, when that path is too deep for Git for Windows (MAX_PATH: `'$GIT_DIR' too big`), the default falls back to `%LOCALAPPDATA%\assistant-worker\worktrees`, still worker-owned. Worktree directory names are short (`<task8>-a<n>-<rand6>`); the full task id is on the branch name.
+
+**What Claude may see**
+- Before spawning the SDK, the worker scrubs every secret-hinted variable from its own `os.environ` (`*TOKEN*`, `*SECRET*`, `*PASSWORD*`, `*PASSWD*`, `*API_KEY*`, `*APIKEY*`, `*CREDENTIAL*`, `*PRIVATE_KEY*`, `AWS_*`, `GH_*`, `GITHUB_*`, `ANTHROPIC*`) after loading its settings into memory. Only `ANTHROPIC_API_KEY` is handed back, via `ClaudeAgentOptions(env={...})`. The key is read from `.env`/env (dev) or the OS credential store (later); it is never written to a prompt, log or event.
+- The task prompt contains the instruction, the branch name and the allowlisted command ids — never tokens, never the project map.
+
+**Truthful results and spend**
+- The `ResultMessage` is captured: `is_error` or `subtype != "success"` → the task is `failed` with `error = subtype` (an interrupt ends as `error_during_execution`, which is reported as `canceled` when the worker requested it). No test is run and no `completed` is reported for an errored run.
+- `max_turns` (`WORKER_CLAUDE_MAX_TURNS`, default 40) and `max_budget_usd` (`WORKER_CLAUDE_MAX_BUDGET_USD`, default 2.0) are always set; the runtime cap still applies.
+- Cancel/timeout: `interrupt()` is sent while the client is alive, then `disconnect()`; any CLI process tree that survives is killed (best effort, Windows `taskkill /T /F` on the transport's pid when discoverable). The worker-run command runner already kills its own child tree on cancellation.
+- Every tool use the model makes is reported as a `task.progress` event (`{tool, path?, denied?}`, throttled), so the phone shows activity during long runs.
+
+**Evidence over intent**
+- After the run the worker snapshots `HEAD` and `refs/remotes/*` and compares them with the pre-run snapshot. A commit without `git_commit` granted, or any moved remote ref, makes the task `failed` with the reason — regardless of what the model said. `commit_created`/`pushed` are derived from these snapshots only.
+- `run_tests`/`run_build` capabilities are enforced in `Workspace.run_command`; allowlisted executables are resolved to absolute paths at startup (`python` → the worker's interpreter via `python_argv()`), and a command that cannot be resolved makes the worker refuse to start.
+- The patch excludes tool caches (`.pytest_cache/`, `__pycache__/`, `*.pyc`, `.mypy_cache/`, `.ruff_cache/`, `node_modules/`, `.DS_Store`), configurable.
+
+**Operator**
+- Enabling: `pip install -e ".[claude]"` in `services/pc-worker`, then `CLAUDE_ADAPTER=claude_agent_sdk` and `ANTHROPIC_API_KEY=...` in `.env`. A claude.ai subscription login is not a permitted way to run the SDK — API key only. PyPI wheels bundle the Claude Code binary (source installs, e.g. ARM64 Windows, need the CLI on PATH or `cli_path`).
+
 ## 9. Test IDs the suite must cover (from blueprint §14)
 
 AUTH-01/02/03, PAIR-01, JOB-01..04, CODE-01..05, APR-01/02, VOICE-01..03, WATCH-01..03, PUSH-01, PRIV-01/02, UPDATE-01. Backend+worker own the server-side ones; Apple owns the client-side UI-state ones.
