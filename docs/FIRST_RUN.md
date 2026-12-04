@@ -53,6 +53,33 @@ python -m worker.main
 `--write-env` stores `WORKER_ID`/`WORKER_TOKEN` in `.env`; the token is never printed. Set
 `WORKSPACE_ROOTS` and `WORKER_PROJECTS` in `.env` for the repos the worker may touch.
 
+### Keep the token out of `.env` (OS credential store, optional)
+
+```powershell
+pip install -e ".[keyring]"
+python -m worker.pair <challenge> --backend https://... --write-keyring --write-env .env
+```
+
+`--write-keyring` puts `WORKER_TOKEN` into the Windows Credential Manager / macOS Keychain
+(service `assistant-worker`, username `WORKER_TOKEN`); with `--write-env` too, `.env` only gets
+`WORKER_ID` and `WORKER_SECRETS_BACKEND=keyring`. `ANTHROPIC_API_KEY` can live there as well:
+`keyring set assistant-worker ANTHROPIC_API_KEY` (the `keyring` package's CLI prompts for it).
+Rotate the worker token later with `python -m worker.rotate --write-keyring` (or `--write-env
+.env`), then restart the worker. Pause/Resume/Remove a PC from the phone's Connections screen.
+
+### Start on boot (Windows)
+
+Once the worker runs by hand, register it (and the backend, if it is on the same PC) as
+Scheduled Tasks that start at logon and restart on failure:
+
+```powershell
+cd infra\deployment\windows
+.\install-backend-task.ps1 -StartNow
+.\install-worker-task.ps1 -StartNow
+```
+
+Details, parameters and the uninstall scripts: [infra/deployment/README.md](../infra/deployment/README.md#start-on-boot-windows).
+
 ## If a code was lost or expired
 
 Run `python -m app.cli pair-code` again (or `--worker` for a PC challenge). Devices can be listed

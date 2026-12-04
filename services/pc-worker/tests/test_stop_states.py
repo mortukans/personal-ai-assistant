@@ -27,7 +27,7 @@ async def test_backend_failed_state_stops_job(git_repo: RepoInfo) -> None:
     """A rejection flips the task to `failed`; the worker must treat that as stop."""
     backend = FakeBackend()
     task_id = backend.add_task(
-        instruction="long running please hang", granted_capabilities=CAPS, max_runtime_seconds=30
+        instruction="[mock:timeout] long running please hang", granted_capabilities=CAPS, max_runtime_seconds=30
     )
     executor = build_executor(git_repo, backend, commands={"unit-tests": SUCCESS_CMD})
     claimed = ClaimedTask.model_validate(backend._claimed(task_id))
@@ -47,7 +47,7 @@ async def test_backend_failed_state_stops_job(git_repo: RepoInfo) -> None:
 async def test_expired_state_stops_job(git_repo: RepoInfo) -> None:
     backend = FakeBackend()
     task_id = backend.add_task(
-        instruction="please hang", granted_capabilities=CAPS, max_runtime_seconds=30
+        instruction="[mock:timeout] please hang", granted_capabilities=CAPS, max_runtime_seconds=30
     )
     executor = build_executor(git_repo, backend, commands={"unit-tests": SUCCESS_CMD})
     claimed = ClaimedTask.model_validate(backend._claimed(task_id))
@@ -66,7 +66,7 @@ async def test_expired_state_stops_job(git_repo: RepoInfo) -> None:
 async def test_killswitch_engaged_mid_run_cancels(git_repo: RepoInfo, tmp_path: Path) -> None:
     backend = FakeBackend()
     task_id = backend.add_task(
-        instruction="please hang", granted_capabilities=CAPS, max_runtime_seconds=30
+        instruction="[mock:timeout] please hang", granted_capabilities=CAPS, max_runtime_seconds=30
     )
     executor = build_executor(git_repo, backend, commands={"unit-tests": SUCCESS_CMD})
     stop_file = tmp_path / "STOP"
@@ -92,7 +92,7 @@ async def test_heartbeat_failures_cancel_running_job(git_repo: RepoInfo) -> None
     """After N consecutive heartbeat failures the running job is canceled (lease lost)."""
     backend = FakeBackend()
     backend.fail_heartbeats = True
-    backend.add_task(instruction="please hang", granted_capabilities=CAPS, max_runtime_seconds=60)
+    backend.add_task(instruction="[mock:timeout] please hang", granted_capabilities=CAPS, max_runtime_seconds=60)
     settings = build_settings(git_repo, {"unit-tests": SUCCESS_CMD})
     settings.heartbeat_seconds = 1
     settings.heartbeat_failures_to_cancel = 3
@@ -102,7 +102,9 @@ async def test_heartbeat_failures_cancel_running_job(git_repo: RepoInfo) -> None
 
     run_task = asyncio.ensure_future(worker.run())
     try:
-        for _ in range(600):  # up to 12 s
+        # ~3 s of heartbeat failures + git worktree setup/teardown on Windows is ~10 s
+        # on an idle machine; give a loaded CI box room (this asserts behaviour, not speed).
+        for _ in range(1500):  # up to 30 s
             if backend.results:
                 break
             await asyncio.sleep(0.02)

@@ -25,7 +25,7 @@ from app.routers.tasks import sse_tail
 from app.tasks import scheduler, service
 from app.tasks import state_machine as sm
 
-from .conftest import Env, _make_env, new_uuid
+from .conftest import Env, _make_env, new_uuid, valid_public_key
 
 # --- helpers ----------------------------------------------------------------
 
@@ -561,7 +561,7 @@ def test_pairing_code_case_insensitive(env: Env):
     assert code == code.lower() and len(code) == 14
     r = env.client.post("/v1/auth/device/pair/finish", json={
         "pairing_code": f"  {code.upper()} ", "device_type": "watch",
-        "public_key": "pk", "device_name": "Watch",
+        "public_key": valid_public_key(), "device_name": "Watch",
     })
     assert r.status_code == 200, r.text
     me = env.client.get("/v1/me", headers={"Authorization": f"Bearer {r.json()['access_token']}"})

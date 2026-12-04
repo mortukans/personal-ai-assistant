@@ -26,6 +26,7 @@ from .logging_config import (
     task_id_var,
     trace_id_var,
 )
+from .ratelimit import TokenBucketLimiter
 from .routers import (
     approvals,
     assistant,
@@ -35,6 +36,7 @@ from .routers import (
     devices,
     health,
     integrations,
+    me,
     projects,
     tasks,
     workers,
@@ -49,7 +51,7 @@ async def lifespan(app: FastAPI):
     settings = get_settings()
     setup_logging(settings.log_format, settings.log_level)
     # Register configured secrets so they are masked if ever logged (PRIV-02).
-    for name in ("anthropic_api_key", "openai_api_key", "elevenlabs_api_key"):
+    for name in ("anthropic_api_key", "openai_api_key", "elevenlabs_api_key", "apns_key_p8"):
         register_secret(getattr(settings, name, ""))
     settings.blob_path.mkdir(parents=True, exist_ok=True)
     init_db()
@@ -76,6 +78,8 @@ def create_app() -> FastAPI:
         lifespan=lifespan,
     )
     install_error_handlers(app)
+    # Per-IP token buckets for the unauthenticated routes (BUILD_SPEC §14).
+    app.state.rate_limiter = TokenBucketLimiter()
 
     @app.middleware("http")
     async def _bind_context(request: Request, call_next):
@@ -94,6 +98,7 @@ def create_app() -> FastAPI:
 
     app.include_router(health.router)
     app.include_router(auth.router)
+    app.include_router(me.router)
     app.include_router(devices.router)
     app.include_router(workers.router)
     app.include_router(projects.router)

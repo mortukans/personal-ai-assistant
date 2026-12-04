@@ -73,7 +73,7 @@ async def test_canceled_attempt_deletes_its_branch(git_repo: RepoInfo) -> None:
     backend = FakeBackend()
     task_id = backend.add_task(
         id="t-cancel1",
-        instruction="please hang",
+        instruction="[mock:timeout] please hang",
         granted_capabilities=CAPS,
         max_runtime_seconds=1,
     )

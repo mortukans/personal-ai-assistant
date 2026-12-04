@@ -76,13 +76,15 @@ struct WatchPairingView: View {
         busy = true; defer { busy = false }
         await model.setBackendURL(url)
         do {
-            // XCODE/VERIFY: generate a real device keypair; send the public key. Stub below.
-            let pub = Data((0..<32).map { _ in UInt8.random(in: 0...255) }).base64EncodedString()
+            // Real P-256 device key (CryptoKit), private key in the watch Keychain; the public key
+            // goes out as base64 X9.63 (65 bytes), which the backend validates (BUILD_SPEC §14).
+            let pub = try model.devicePublicKeyBase64()
             let req = PairFinishRequest(pairingCode: PairingCode.normalize(code),
                                         deviceType: .watch, publicKey: pub, deviceName: "Apple Watch")
             _ = try await model.session.completePairing(req)
-            model.authState = .paired
-            await model.refresh()
+            await model.didPair()   // refresh + APNs registration
+        } catch let e as DeviceKeyError {
+            error = "Couldn't create this watch's key (\(String(describing: e))). Nothing was paired."
         } catch let e as APIError {
             switch e {
             case .notFound, .conflict, .validation:

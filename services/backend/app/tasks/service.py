@@ -38,6 +38,7 @@ from ..errors import conflict, forbidden, not_found, validation
 from ..ids import iso, iso_in, new_id, parse_iso
 from ..ids import now as utcnow
 from ..policy import grant_capabilities, risk_for_capabilities
+from ..push import NOTIFY_STATES, notify_owner
 from . import state_machine as sm
 
 DEFAULT_MAX_RUNTIME_SECONDS = 1800
@@ -133,6 +134,10 @@ def set_state(
     session.add(task)
     if event_type:
         emit_event(session, task.id, event_type, payload)
+    if new_state in NOTIFY_STATES:
+        # Silent push on awaiting_approval and every terminal state (§14).
+        # notify_owner never raises; the caller's commit persists any cleared token.
+        notify_owner(session, task.owner_id, reason=f"task.{new_state}")
 
 
 # ---------------------------------------------------------------------------
@@ -292,11 +297,31 @@ def finalize_answer(
     return result
 
 
-def list_tasks(session: Session, owner: User, status: str | None) -> list[Task]:
+TASK_LIST_DEFAULT_LIMIT = 50
+TASK_LIST_MAX_LIMIT = 200
+
+
+def list_tasks(
+    session: Session,
+    owner: User,
+    status: str | None,
+    *,
+    limit: int = TASK_LIST_DEFAULT_LIMIT,
+    before: str | None = None,
+) -> list[Task]:
+    """The owner's tasks, newest first, keyset-paginated on ``created_at``.
+
+    ``before`` is the ``created_at`` of the last task of the previous page
+    (``X-Next-Before``); only tasks created strictly earlier are returned.
+    """
+    limit = max(1, min(limit, TASK_LIST_MAX_LIMIT))
     stmt = select(Task).where(Task.owner_id == owner.id)
     if status:
         stmt = stmt.where(Task.state == status)
-    return list(session.exec(stmt.order_by(Task.created_at)).all())
+    if before:
+        stmt = stmt.where(Task.created_at < before)
+    stmt = stmt.order_by(Task.created_at.desc(), Task.id.desc()).limit(limit)
+    return list(session.exec(stmt).all())
 
 
 def get_owned_task(session: Session, task_id: str, owner: User) -> Task:
@@ -447,6 +472,9 @@ def append_worker_event(
     original task submission).
     """
     from ..policy import create_approval  # local import avoids a cycle
+
+    if type_ not in sm.EVENT_TYPES:
+        raise validation(f"Unknown event type {type_!r}")
 
     target = sm.EVENT_STATE.get(type_)
     if target and task.state != target and sm.can_transition(task.state, target):
@@ -772,8 +800,10 @@ def recover_stale_leases(
             continue
 
         worker = session.get(Worker, lease.worker_id)
-        # Rule 1: liveness check before any re-execution.
-        if worker and worker.last_heartbeat:
+        # Rule 1: liveness check before any re-execution. A revoked worker is
+        # rejected at every route from the moment of revocation (its heartbeat
+        # path stops it), so its last heartbeat no longer counts as liveness.
+        if worker and worker.revoked_at is None and worker.last_heartbeat:
             age = (utcnow() - parse_iso(worker.last_heartbeat)).total_seconds()
             if age < liveness:
                 report.append({"task_id": task.id, "action": "worker_alive_skip"})
@@ -845,6 +875,22 @@ def _expire(session: Session, task: Task, reason: str, detail: dict) -> None:
         session, action="task.expire", outcome="ok", actor_id="system",
         resource_id=task.id, detail={"reason": reason, **detail},
     )
+
+
+def expire_worker_leases(session: Session, worker_id: str) -> int:
+    """Expire every lease a worker holds so the next scheduler tick recovers them.
+
+    Used when the owner revokes the worker (BUILD_SPEC §14): its claimed/running
+    tasks go back to ``queued`` through the normal stale-lease path (liveness is
+    void for a revoked worker; the destructive guard still applies).
+    """
+    past = iso(utcnow() - timedelta(seconds=1))
+    count = 0
+    for lease in session.exec(select(TaskLease).where(TaskLease.worker_id == worker_id)).all():
+        lease.lease_expiry = past
+        session.add(lease)
+        count += 1
+    return count
 
 
 def expire_queued_tasks(session: Session, settings: Settings) -> list[str]:

@@ -50,6 +50,15 @@ class BlobStore:
     def exists(self, storage_key: str) -> bool:
         return os.path.exists(_os_path(self.root / storage_key))
 
+    def delete(self, storage_key: str) -> bool:
+        """Remove a blob; True if it existed. Missing blobs are not an error."""
+        full = _os_path(self.root / storage_key)
+        try:
+            os.remove(full)
+        except FileNotFoundError:
+            return False
+        return True
+
 
 _store: BlobStore | None = None
 

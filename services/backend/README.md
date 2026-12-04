@@ -68,6 +68,28 @@ curl -X POST http://localhost:8077/v1/auth/dev/bootstrap
 Use `access_token` as `Authorization: Bearer <token>` for device/user endpoints,
 and `worker_token` for worker endpoints.
 
+### Hardening (Phase 6, BUILD_SPEC §14)
+
+- **Sessions**: refresh tokens expire after `REFRESH_TOKEN_TTL` (30 d, sliding);
+  presenting a refresh token that was already rotated away revokes every session
+  of that device (`401 refresh token reuse detected`, audit `session.reuse_detected`).
+- **Workers**: `POST /v1/workers/{id}/token/rotate` (worker auth) with a
+  `WORKER_TOKEN_GRACE_SECONDS` overlap; `DELETE /v1/workers/{id}` revokes (its
+  tasks are re-queued by stale-lease recovery); `POST …/pause` / `…/resume` is
+  the server kill switch (`heartbeat` answers `paused: true`, `next-task` is 204).
+- **Rate limits**: `RATE_LIMIT_PER_MINUTE` per client IP on the three
+  unauthenticated routes (429 + `Retry-After`).
+- **Device keys**: `pair/finish` requires a real P-256 public key (base64 of the
+  65-byte X9.63 form); `DeviceOut.public_key_fingerprint`. Signatures are **not**
+  verified yet.
+- **Audio**: `AUDIO_MAX_BYTES` (413), content-type allowlist (415), clips not
+  stored unless `AUDIO_RETENTION_SECONDS` > 0 (then purged by the scheduler).
+- **Push**: `PUT/DELETE /v1/devices/{id}/push-token`; silent pushes on
+  `awaiting_approval` and terminal states (`PUSH_PROVIDER=mock|apns`).
+- **Data**: `GET /v1/me/export` (no tokens/hashes/keys/paths) and `DELETE /v1/me`.
+- **Lists**: `GET /v1/tasks?limit=&before=` newest first, `X-Next-Before` cursor;
+  `TaskCreate` bounds and the event-type allowlist are 422s.
+
 ### Runtime behaviour worth knowing
 
 - **Only `POST /v1/tasks/{id}/result` finalizes a task.** Worker events of type

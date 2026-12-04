@@ -12,8 +12,8 @@ from ..config import Settings, get_settings
 from ..db import Device, PairingCode, User, Worker, get_session
 from ..errors import conflict, not_found
 from ..ids import is_past, iso, iso_in, new_id, normalize_code, pairing_code
+from ..ratelimit import rate_limit
 from ..schemas import (
-    DeviceOut,
     DevicePairFinish,
     Me,
     PairStartOut,
@@ -29,6 +29,7 @@ from ..security import (
     revoke_device_sessions,
     rotate_device_session,
 )
+from .devices import decode_public_key, device_out
 
 router = APIRouter(tags=["auth"])
 
@@ -37,13 +38,7 @@ router = APIRouter(tags=["auth"])
 def me(ctx: DeviceContext = Depends(require_device)) -> Me:
     return Me(
         user=UserOut(id=ctx.user.id, created_at=ctx.user.created_at),
-        device=DeviceOut(
-            id=ctx.device.id,
-            type=ctx.device.type,
-            name=ctx.device.name,
-            last_seen_at=ctx.device.last_seen_at,
-            revoked_at=ctx.device.revoked_at,
-        ),
+        device=device_out(ctx.device),
     )
 
 
@@ -68,7 +63,9 @@ def device_pair_start(
     return PairStartOut(pairing_code=code, expires_at=row.expires_at)
 
 
-@router.post("/v1/auth/device/pair/finish", response_model=TokenPair)
+@router.post(
+    "/v1/auth/device/pair/finish", response_model=TokenPair, dependencies=[Depends(rate_limit)]
+)
 def device_pair_finish(
     body: DevicePairFinish,
     session: Session = Depends(get_session),
@@ -77,7 +74,11 @@ def device_pair_finish(
     """Complete pairing: consume the code, mint tokens for the new device.
 
     Codes are case-insensitive (generated lowercase; input stripped + lowercased).
+    ``public_key`` must be a real P-256 key (base64 of the 65-byte X9.63 form,
+    BUILD_SPEC §14); anything else is a 422 before the code is consumed. The
+    key is identity evidence only: signatures are not verified yet.
     """
+    decode_public_key(body.public_key)
     code = session.get(PairingCode, normalize_code(body.pairing_code))
     if code is None or code.kind != "device":
         raise not_found("Unknown pairing code")
@@ -92,7 +93,7 @@ def device_pair_finish(
         user_id=code.user_id,
         type=body.device_type,
         name=body.device_name,
-        public_key=body.public_key,
+        public_key=body.public_key.strip(),
         last_seen_at=iso(),
         revoked_at=None,
     )
@@ -113,7 +114,9 @@ def device_pair_finish(
     )
 
 
-@router.post("/v1/auth/token/refresh", response_model=TokenPair)
+@router.post(
+    "/v1/auth/token/refresh", response_model=TokenPair, dependencies=[Depends(rate_limit)]
+)
 def token_refresh(
     body: RefreshIn,
     session: Session = Depends(get_session),

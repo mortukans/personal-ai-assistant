@@ -85,6 +85,22 @@ final class TaskStoreStateTests: XCTestCase {
         XCTAssertTrue(stub.lastRequest?.url?.query?.contains("status=awaiting_approval") == true)
     }
 
+    func testLocalFilterNeverTouchesTheUnfilteredList() async {
+        // BUILD_SPEC §14: TasksView's filter is local over the unfiltered store (no server call).
+        let stub = StubTransport()
+        let taskStore = makeStore(stub)
+        stub.enqueue(status: 200, json: "[\(task("t-1", .running)),\(task("t-2", .completed)),\(task("t-3", .running))]")
+        await taskStore.refreshTasks()
+        let requestsBefore = stub.requests.count
+
+        XCTAssertEqual(Set(taskStore.tasks(filteredBy: .running).map(\.id)), ["t-1", "t-3"])
+        XCTAssertEqual(taskStore.tasks(filteredBy: .completed).map(\.id), ["t-2"])
+        XCTAssertTrue(taskStore.tasks(filteredBy: .failed).isEmpty)
+        XCTAssertEqual(taskStore.tasks(filteredBy: nil), taskStore.tasks)
+        XCTAssertEqual(Set(taskStore.tasks.map(\.id)), ["t-1", "t-2", "t-3"], "filtering must not mutate the list")
+        XCTAssertEqual(stub.requests.count, requestsBefore, "filtering must not hit the network")
+    }
+
     func testIsTerminalPrefersDetailOverList() async {
         let stub = StubTransport()
         let taskStore = makeStore(stub)

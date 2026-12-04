@@ -220,6 +220,48 @@ The real adapter uses the **Claude Agent SDK** (`claude-agent-sdk`, pinned `>=0.
 - The phone chat sends through `/v1/assistant/turns {source: "phone", conversation_id}`; the answer is appended as the assistant message; a proposed task is shown as an inline card with **Create task / Dismiss** (Create → `POST /v1/tasks`, then a banner with the short id; the Tasks tab shows it).
 - Watch background refresh: `WKApplication.shared.scheduleBackgroundRefresh(withPreferredDate:)` ~15 min ahead is scheduled when the scene goes inactive/background and again after each background refresh; refresh fetches tasks + pending approvals and fires the approval haptic when a new approval id appears.
 
+## 14. Phase 6 decisions (2026-12-04) — hardening
+
+**Sessions and tokens**
+- `DeviceSession` gains `refresh_expires_at` (= issue time + `REFRESH_TOKEN_TTL`, default 30 d) and `previous_refresh_hash`. Refresh with an expired refresh token → 401 `refresh token expired`. Reuse detection: presenting a refresh token whose hash equals `previous_refresh_hash` of a session that has already rotated revokes **all** sessions of that device (`revoked_at`) and returns 401 `refresh token reuse detected`; audit `session.reuse_detected`. Access TTL unchanged (1 h).
+- Worker token rotation: `POST /v1/workers/{id}/token/rotate` (worker auth, own id) returns `{worker_id, worker_token}`; the previous token stays valid for `WORKER_TOKEN_GRACE_SECONDS` (default 60) via `Worker.previous_token_hash` / `previous_token_expires_at`, then dies. Worker side: `python -m worker.rotate --write-env .env` (rewrites `WORKER_TOKEN`, never prints it).
+- `DELETE /v1/workers/{id}` (device auth, owner): sets `revoked_at`; the token is rejected from then on (heartbeat/next-task → 401), the worker's heartbeat-failure path stops it; tasks `claimed`/`running` by that worker are returned to `queued` by the existing stale-lease recovery. Returns 204; unknown or foreign → 404.
+- Server kill switch: `POST /v1/workers/{id}/pause` and `/resume` (device auth, owner) set/clear `Worker.paused_at`. A paused worker's `next-task` always returns 204 and its heartbeat response carries `{"ok": true, "paused": true}`; the worker logs it and does not claim. `WorkerOut.paused: bool`. iOS Connections gets Pause/Resume/Remove on each worker row.
+- Rate limiting on the three unauthenticated routes (`/v1/auth/device/pair/finish`, `/v1/workers/pair/finish`, `/v1/auth/token/refresh`): in-process token bucket per client IP, `RATE_LIMIT_PER_MINUTE` (default 10, burst 10) → 429 with `Retry-After`. Tests set a low limit and assert the 429.
+
+**Device identity**
+- Both Apple apps generate a real P-256 keypair with CryptoKit on first launch, keep the private key in the Keychain (`lv.assistant.device-key`, this-device-only, never synced), and send the public key at pairing as base64 of the 65-byte X9.63 representation. The backend validates that shape (base64, 65 bytes, leading `0x04`) at `pair/finish` → 422 otherwise, stores it, and exposes `public_key_fingerprint` (first 16 hex of sha256) on `DeviceOut`. **The backend does not yet verify signatures**: the key is identity evidence and the hook for future proof-of-possession; documented as such in `docs/threat-model.md`. The dev bootstrap route keeps `public_key="dev"`.
+
+**Audio**
+- `POST /v1/audio/transcriptions`: `AUDIO_MAX_BYTES` (default 2 MiB) → 413; content-type allowlist `audio/m4a, audio/mp4, audio/x-m4a, audio/aac, audio/wav, audio/x-wav, audio/mpeg, application/octet-stream` → 415 otherwise. Clips are **not stored by default** (`AUDIO_RETENTION_SECONDS=0`: transcribe from memory, never written to the blob store). When > 0, the clip is recorded in `audio_clips` (`id, device_id, storage_key, size, created_at`) and the scheduler deletes rows and blobs older than the retention each tick (`BlobStore.delete(storage_key)` is added). The mock TTS keeps returning WAV; the contract lists `audio/wav` for mock and `audio/mpeg` for the real providers and the backend sets the real media type per provider.
+
+**Push (PUSH-01)**
+- `PUT /v1/devices/{id}/push-token` (device auth, own device only, else 403) body `{token, platform: "ios"|"watchos", environment: "sandbox"|"production"}` stores `push_token`/`push_platform`/`push_environment`/`push_updated_at` on `Device`. `DELETE` clears it.
+- `app/push/`: `PUSH_PROVIDER=mock|apns` (default mock, which records sends in memory for tests and logs at INFO). APNs: HTTP/2 token auth with `APNS_KEY_ID`, `APNS_TEAM_ID`, `APNS_KEY_P8` (or `APNS_KEY_PATH`), `APNS_TOPIC` (= bundle id; the watch app's topic is `<bundle>.watchkitapp`), host per environment; optional extra `push = ["httpx[http2]>=0.27", "PyJWT[crypto]>=2.8"]`. 410/`BadDeviceToken` clears the stored token.
+- Sends are **silent** (`{"aps": {"content-available": 1}}`, no job data) to every registered device of the owner on `task.awaiting_approval` and on every terminal state (`completed|failed|canceled|expired`), from `set_state`/`submit_result` via a `push.notify_owner(session, user_id, reason)` hook that never raises. Apps keep refetching authoritative state on wake (unchanged).
+- iOS registers the token through the endpoint on launch when paired and right after pairing; the watch does the same via `WKApplicationDelegate.didRegisterForRemoteNotifications(withDeviceToken:)` (best effort; watchOS budgets background pushes).
+
+**Operations**
+- `infra/deployment/windows/`: `install-backend-task.ps1` and `install-worker-task.ps1` register Scheduled Tasks (`schtasks`, run at logon, restart on failure, working directory = the service dir, `python -m uvicorn …` / `python -m worker.main`), plus `uninstall-*.ps1`; README section "Start on boot (Windows)". No third-party service wrapper.
+- Secret storage: `keyring` optional extra in both services. Backend `SecretStore` reads provider keys from the OS credential store when `SECRETS_BACKEND=keyring` (service `assistant-backend`, username = the variable name), env/`.env` otherwise. Worker: `WORKER_SECRETS_BACKEND=keyring` reads `WORKER_TOKEN` and `ANTHROPIC_API_KEY` from service `assistant-worker`; `python -m worker.pair … --write-keyring` and `python -m worker.rotate --write-keyring` store there instead of `.env`. The `.env` path remains the default and documented.
+- Mock adapter: in `WORKER_MOCK_MODE=auto` the failure/timeout modes are selected **only** by an explicit tag at the start of the instruction (`[mock:failure]`, `[mock:timeout]`); plain words like "failing" or "hang" no longer change behaviour. `scripts/e2e_demo.py` uses the tags.
+
+**Contracts and API polish**
+- `contracts/openapi.yaml`: replace every `nullable: true` with OpenAPI 3.1 type unions (`type: [string, "null"]`); add `decided_by`, `granted_capabilities`, `max_runtime_seconds`, `requires_review`, `public_key_fingerprint`, `paused`, the push-token, pause/resume, delete-worker, token-rotate, export and delete-me routes; `TaskCreate` bounds (`instruction` ≤ 8000 chars, `max_runtime_seconds` 30–86400, `client_request_id` ≤ 128) enforced server-side (422). Worker events with a `type` outside the allowlist → 422 (already enforced; add the contract enum and a test). CI's `openapi-spec-validator` step must pass.
+- `GET /v1/tasks?limit=&before=`: default 50, max 200, newest first, `before` = a task `created_at` cursor; the response stays a JSON array and the next cursor is returned in the `X-Next-Before` header (clients ignore it for now).
+- `GET /v1/me/export` returns a JSON document of the owner's data (user, devices without keys, projects without paths, tasks + results, conversations + messages, approvals, audit events of their own) — never tokens, hashes or provider keys. `DELETE /v1/me` revokes every session and token, deletes the owner's rows and blobs, returns 204; the app signs out locally afterwards. Both audited.
+
+**Apple polish**
+- Settings: "Export my data" calls the export and presents a share sheet with the JSON file; "Delete all my data" calls `DELETE /v1/me` after the confirmation dialog, then signs out (tokens cleared). `TasksView` filter stays local over the unfiltered store (already fixed; keep the test).
+- WatchConnectivity: a snapshot pushed before activation completes is queued and sent from `activationDidCompleteWith`, so the first snapshot is never dropped (both directions where applicable).
+- Connections: worker rows get Pause/Resume and Remove (confirmation), showing `paused`.
+
+**CI**
+- `.github/workflows/ci.yml` runs on `main`, `review/**` and pull requests; adds an `e2e` job (ubuntu, `python scripts/e2e_demo.py` with a git identity configured; the script already starts both services) and an `apple-host-tests` job on `macos-26` running `swift test --package-path apps/apple/AssistantKit` (the repo is public, so macOS minutes are free). `ci-ok` needs both.
+
+**Docs**
+- `docs/threat-model.md` and `docs/release-checklist.md` are refreshed to the implemented state (what is enforced, what is not: no signature verification, no realtime voice, mock providers by default); `docs/STATUS.md` lists Phase 6; `docs/runbooks.md` gains revoke/pause/rotate/delete-me procedures.
+
 ## 9. Test IDs the suite must cover (from blueprint §14)
 
 AUTH-01/02/03, PAIR-01, JOB-01..04, CODE-01..05, APR-01/02, VOICE-01..03, WATCH-01..03, PUSH-01, PRIV-01/02, UPDATE-01. Backend+worker own the server-side ones; Apple owns the client-side UI-state ones.

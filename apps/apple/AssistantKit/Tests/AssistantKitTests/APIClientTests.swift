@@ -248,6 +248,111 @@ final class APIClientTests: XCTestCase {
         XCTAssertNil(req.httpBody)
     }
 
+    // MARK: - Phase 6 (BUILD_SPEC §14): push token, worker pause/resume/remove, export, delete-me
+
+    func testRegisterPushTokenIsPutWithPlatformAndEnvironment() async throws {
+        let store = InMemoryTokenStore(TokenPair(deviceId: "d1", accessToken: "AT", refreshToken: "RT", expiresIn: 3600))
+        let stub = StubTransport()
+        let (client, _) = makeClient(store: store, transport: stub)
+        stub.enqueue(status: 204)
+        try await client.registerPushToken(deviceId: "d1", token: "0a1b2c", platform: .watchos, environment: .sandbox)
+        let req = try XCTUnwrap(stub.lastRequest)
+        XCTAssertEqual(req.httpMethod, "PUT")
+        XCTAssertEqual(req.url?.path, "/v1/devices/d1/push-token")
+        XCTAssertEqual(req.value(forHTTPHeaderField: "Authorization"), "Bearer AT")
+        XCTAssertEqual(req.value(forHTTPHeaderField: "Content-Type"), "application/json")
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(req.httpBody)) as? [String: Any])
+        XCTAssertEqual(json["token"] as? String, "0a1b2c")
+        XCTAssertEqual(json["platform"] as? String, "watchos")
+        XCTAssertEqual(json["environment"] as? String, "sandbox")
+        XCTAssertEqual(json.count, 3)
+    }
+
+    func testRegisterPushTokenAcceptsEmpty200AndIOSPlatform() async throws {
+        let store = InMemoryTokenStore(TokenPair(deviceId: "d1", accessToken: "AT", refreshToken: "RT", expiresIn: 3600))
+        let stub = StubTransport()
+        let (client, _) = makeClient(store: store, transport: stub)
+        stub.enqueue(status: 200)
+        try await client.registerPushToken(deviceId: "d1", token: "ff", platform: .ios, environment: .production)
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(stub.lastRequest?.httpBody)) as? [String: Any])
+        XCTAssertEqual(json["platform"] as? String, "ios")
+        XCTAssertEqual(json["environment"] as? String, "production")
+    }
+
+    func testUnregisterPushTokenIsDelete() async throws {
+        let store = InMemoryTokenStore(TokenPair(deviceId: "d1", accessToken: "AT", refreshToken: "RT", expiresIn: 3600))
+        let stub = StubTransport()
+        let (client, _) = makeClient(store: store, transport: stub)
+        stub.enqueue(status: 204)
+        try await client.unregisterPushToken(deviceId: "d1")
+        let req = try XCTUnwrap(stub.lastRequest)
+        XCTAssertEqual(req.httpMethod, "DELETE")
+        XCTAssertEqual(req.url?.path, "/v1/devices/d1/push-token")
+        XCTAssertNil(req.httpBody)
+    }
+
+    func testPushTokenHexIsLowercaseTwoDigitsPerByte() {
+        XCTAssertEqual(PushToken.hex(Data([0x00, 0x0a, 0xff, 0x10])), "000aff10")
+        XCTAssertEqual(PushToken.hex(Data()), "")
+    }
+
+    func testWorkerPauseResumeRemoveRoutes() async throws {
+        let store = InMemoryTokenStore(TokenPair(deviceId: "d1", accessToken: "AT", refreshToken: "RT", expiresIn: 3600))
+        let stub = StubTransport()
+        let (client, _) = makeClient(store: store, transport: stub)
+        stub.enqueue(status: 204); stub.enqueue(status: 204); stub.enqueue(status: 204)
+        try await client.pauseWorker("w-1")
+        try await client.resumeWorker("w-1")
+        try await client.removeWorker("w-1")
+        XCTAssertEqual(stub.requests.map { $0.httpMethod }, ["POST", "POST", "DELETE"])
+        XCTAssertEqual(stub.requests.map { $0.url?.path },
+                       ["/v1/workers/w-1/pause", "/v1/workers/w-1/resume", "/v1/workers/w-1"])
+        XCTAssertTrue(stub.requests.allSatisfy { $0.value(forHTTPHeaderField: "Authorization") == "Bearer AT" })
+        XCTAssertTrue(stub.requests.allSatisfy { $0.httpBody == nil })
+    }
+
+    func testRemoveUnknownWorkerMapsToNotFound() async throws {
+        let store = InMemoryTokenStore(TokenPair(deviceId: "d1", accessToken: "AT", refreshToken: "RT", expiresIn: 3600))
+        let stub = StubTransport()
+        let (client, _) = makeClient(store: store, transport: stub)
+        stub.enqueue(status: 404, json: #"{"error":{"code":"not_found","message":"no such worker"}}"#)
+        do {
+            try await client.removeWorker("ghost")
+            XCTFail("expected notFound")
+        } catch let error as APIError {
+            XCTAssertEqual(error, .notFound)
+        }
+    }
+
+    func testExportMyDataReturnsRawJSONBytes() async throws {
+        let store = InMemoryTokenStore(TokenPair(deviceId: "d1", accessToken: "AT", refreshToken: "RT", expiresIn: 3600))
+        let stub = StubTransport()
+        let (client, _) = makeClient(store: store, transport: stub)
+        let doc = #"{"user":{"id":"u1"},"devices":[],"projects":[],"tasks":[]}"#
+        stub.enqueue(status: 200, json: doc)
+        let data = try await client.exportMyData()
+        XCTAssertEqual(String(decoding: data, as: UTF8.self), doc)   // verbatim, so the shared file is the server's
+        let req = try XCTUnwrap(stub.lastRequest)
+        XCTAssertEqual(req.httpMethod, "GET")
+        XCTAssertEqual(req.url?.path, "/v1/me/export")
+        XCTAssertEqual(req.value(forHTTPHeaderField: "Accept"), "application/json")
+        XCTAssertEqual(req.value(forHTTPHeaderField: "Authorization"), "Bearer AT")
+        XCTAssertNil(req.httpBody)
+    }
+
+    func testDeleteMeIsAuthenticatedDelete() async throws {
+        let store = InMemoryTokenStore(TokenPair(deviceId: "d1", accessToken: "AT", refreshToken: "RT", expiresIn: 3600))
+        let stub = StubTransport()
+        let (client, _) = makeClient(store: store, transport: stub)
+        stub.enqueue(status: 204)
+        try await client.deleteMe()
+        let req = try XCTUnwrap(stub.lastRequest)
+        XCTAssertEqual(req.httpMethod, "DELETE")
+        XCTAssertEqual(req.url?.path, "/v1/me")
+        XCTAssertEqual(req.value(forHTTPHeaderField: "Authorization"), "Bearer AT")
+        XCTAssertNil(req.httpBody)
+    }
+
     func testMultipartTranscriptionRequestShape() async throws {
         let store = InMemoryTokenStore(TokenPair(deviceId: "d1", accessToken: "AT", refreshToken: "RT", expiresIn: 3600))
         let stub = StubTransport()

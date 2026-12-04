@@ -88,6 +88,6 @@ async def test_transport_error_is_retried() -> None:
     transport = httpx.MockTransport(handler)
     inner = httpx.AsyncClient(base_url="http://b.test", transport=transport)
     client = BackendClient("http://b.test", "tok", max_retries=3, client=inner)
-    assert await client.heartbeat("w-test") is True
+    assert (await client.heartbeat("w-test")).ok is True
     assert calls["n"] == 2  # first raised, retried, second succeeded
     await client.aclose()

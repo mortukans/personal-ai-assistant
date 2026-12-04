@@ -31,7 +31,7 @@
           "type": "array",
           "items": { "type": "string", "enum": ["read_repo", "edit_branch", "run_tests", "run_build", "format_code", "git_commit", "git_push", "network_access"] }
         },
-        "max_runtime_seconds": { "type": "integer", "minimum": 1 },
+        "max_runtime_seconds": { "type": "integer", "minimum": 30, "maximum": 86400 },
         "requires_review": { "type": "boolean" },
         "reason": { "type": "string", "description": "Why a task was proposed (shown to the human)" }
       }

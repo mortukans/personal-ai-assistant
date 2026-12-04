@@ -50,6 +50,45 @@ unverified. Do not choose C if Watch-without-phone use matters; verify on device
 - Single user, minimal exposure, verifying on your own devices now: **C** (above).
 - Otherwise avoid **A**.
 
+## Start on boot (Windows)
+
+Both services run as **Scheduled Tasks** of the logged-in user (no third-party service
+wrapper, BUILD_SPEC §14). The scripts in [`windows/`](windows/) use `Register-ScheduledTask`:
+run at logon as the current user, restart on failure 3x (one minute apart), no execution
+time limit, one instance at a time, working directory = the service directory (so `.env`,
+the SQLite DB, `var/` and the OS credential store are found), stdout/stderr appended to
+`services/<service>/var/logs/<backend|worker>.log`. Re-running an install script replaces
+the task (idempotent). From PowerShell on the PC (no elevation needed):
+
+```powershell
+cd infra\deployment\windows
+.\install-backend-task.ps1 [-RepoPath C:\code\assistant] [-PythonPath ...\python.exe] [-BindHost 127.0.0.1] [-Port 8077] [-StartNow]
+.\install-worker-task.ps1  [-RepoPath C:\code\assistant] [-PythonPath ...\python.exe] [-StartNow]
+
+Start-ScheduledTask -TaskName AssistantBackend      # or wait for the next logon
+Start-ScheduledTask -TaskName AssistantWorker
+Get-ScheduledTask -TaskName AssistantWorker | Get-ScheduledTaskInfo
+Get-Content services\pc-worker\var\logs\worker.log -Tail 50 -Wait
+
+.\uninstall-worker-task.ps1                         # stop + remove (logs are kept)
+.\uninstall-backend-task.ps1
+```
+
+`-RepoPath` defaults to the checkout the scripts live in; `-PythonPath` defaults to the
+service's `.venv\Scripts\python.exe` (else the first `python` on PATH). The backend binds
+`127.0.0.1` by default: keep TLS in front of it (`tailscale serve --bg 8077`, variant C) and
+never forward the plain port. The task only runs while that user is logged in (an "at logon"
+trigger with an interactive logon type): set the PC to sign in automatically or use a locked
+session; the credential store (`WORKER_SECRETS_BACKEND=keyring`) is per user, so register the
+task as the same user that stored the secrets. Secrets stay in `.env` or the credential store;
+nothing is written into the task definition. The scripts have been parse-checked, not yet
+exercised on a production PC.
+
+A worker whose token was **revoked** from the phone exits with code 3 after logging the
+reason; the task restarts it three times and then leaves it stopped, which is the intended
+end state (re-pair with `python -m worker.pair`). Pause/Resume from the phone never stops the
+process: the worker keeps heartbeating and simply stops claiming.
+
 ## Dev only
 
 `infra/docker-compose.dev.yml` runs the backend on `localhost:8077`. It is not a production deployment (SQLite, no TLS).

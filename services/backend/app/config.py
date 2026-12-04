@@ -57,6 +57,32 @@ class Settings(BaseSettings):
     # Larger bodies are rejected with 413 before anything is stored.
     artifact_max_bytes: int = 5_242_880
 
+    # Phase 6 hardening (BUILD_SPEC §14).
+    # A rotated worker token keeps its predecessor valid for this many seconds.
+    worker_token_grace_seconds: int = 60
+    # Token bucket per client IP on the three unauthenticated routes
+    # (device pair/finish, worker pair/finish, token refresh): sustained rate and
+    # burst are both this value; excess is a 429 with Retry-After.
+    rate_limit_per_minute: int = 10
+    # POST /v1/audio/transcriptions: larger clips are a 413.
+    audio_max_bytes: int = 2_097_152
+    # 0 = clips are transcribed from memory and never written to the blob store.
+    # > 0 = clips are kept (audio_clips table) and purged by the scheduler after
+    # this many seconds.
+    audio_retention_seconds: int = 0
+    # Silent push on approvals and terminal task states. mock records sends in
+    # memory (tests) and logs; apns needs the optional extra `push`.
+    push_provider: str = "mock"  # mock | apns
+    apns_key_id: str = ""
+    apns_team_id: str = ""
+    apns_key_p8: str = ""  # PEM contents (or use apns_key_path)
+    apns_key_path: str = ""
+    apns_topic: str = ""  # iOS bundle id; the watch topic is <bundle>.watchkitapp
+    # Where SecretStore reads provider keys from: env/.env (default) or the OS
+    # credential store via the optional `keyring` extra (service
+    # "assistant-backend", username = the variable name, e.g. ANTHROPIC_API_KEY).
+    secrets_backend: str = "env"  # env | keyring
+
     # DEV ONLY: exposes POST /v1/auth/dev/bootstrap (mints credentials with no
     # pairing). Off by default; the operator CLI (python -m app.cli) is the
     # supported first-run path.
@@ -87,9 +113,27 @@ class SecretStore:
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
 
+    KEYRING_SERVICE = "assistant-backend"
+
     def get(self, name: str) -> str | None:
+        if self._settings.secrets_backend == "keyring":
+            value = self._from_keyring(name.upper())
+            if value:
+                return value
         value = getattr(self._settings, name.lower(), "") or ""
         return value or None
+
+    @staticmethod
+    def _from_keyring(name: str) -> str | None:
+        """OS credential store lookup (optional extra ``keyring``); None if absent."""
+        try:
+            import keyring  # noqa: PLC0415
+        except ImportError:
+            return None
+        try:
+            return keyring.get_password(SecretStore.KEYRING_SERVICE, name) or None
+        except Exception:  # noqa: BLE001 - a broken backend must not take the server down
+            return None
 
     def require(self, name: str) -> str:
         value = self.get(name)

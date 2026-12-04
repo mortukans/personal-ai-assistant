@@ -20,7 +20,7 @@ async def test_timed_out_job_leaves_main_repo_untouched(git_repo: RepoInfo) -> N
 
     backend = FakeBackend()
     task_id = backend.add_task(
-        instruction="please timeout",  # drives mock timeout mode
+        instruction="[mock:timeout] please timeout",  # drives mock timeout mode
         granted_capabilities=["read_repo", "edit_branch", "run_tests"],
         max_runtime_seconds=1,  # orchestrator cancels at the runtime cap
     )
@@ -50,7 +50,7 @@ async def test_external_cancel_stops_job(git_repo: RepoInfo) -> None:
 
     backend = FakeBackend()
     task_id = backend.add_task(
-        instruction="long running please timeout",
+        instruction="[mock:timeout] long running please timeout",
         granted_capabilities=["read_repo", "edit_branch", "run_tests"],
         max_runtime_seconds=30,
     )

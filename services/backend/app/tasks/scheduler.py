@@ -3,7 +3,8 @@
 Every ``lease_seconds / 2`` the loop runs one *tick*:
   1. stale-lease recovery (liveness first, destructive guard, then re-queue);
   2. expiry of ``queued`` tasks older than ``queued_ttl_seconds``;
-  3. expiry of claimed/running tasks past ``max_runtime_seconds`` + grace.
+  3. expiry of claimed/running tasks past ``max_runtime_seconds`` + grace;
+  4. purge of retained audio clips older than ``audio_retention_seconds``.
 
 Each step uses its own short-lived session and commits independently, so one
 failing step never blocks the others. The loop itself never dies: every
@@ -18,6 +19,7 @@ import asyncio
 from sqlmodel import Session
 from starlette.concurrency import run_in_threadpool
 
+from ..audio_retention import purge_audio_clips
 from ..config import Settings
 from ..db import get_engine
 from ..logging_config import get_logger, log_event
@@ -28,7 +30,9 @@ log = get_logger("scheduler")
 
 def run_tick(settings: Settings) -> dict:
     """Run one scheduler pass synchronously; returns a small report."""
-    report: dict = {"recovered": [], "expired_queued": [], "expired_runtime": []}
+    report: dict = {
+        "recovered": [], "expired_queued": [], "expired_runtime": [], "purged_audio": [],
+    }
     engine = get_engine()
 
     with Session(engine) as session:
@@ -39,6 +43,9 @@ def run_tick(settings: Settings) -> dict:
         session.commit()
     with Session(engine) as session:
         report["expired_runtime"] = service.expire_overrun_tasks(session, settings)
+        session.commit()
+    with Session(engine) as session:
+        report["purged_audio"] = purge_audio_clips(session, settings)
         session.commit()
 
     if any(report.values()):

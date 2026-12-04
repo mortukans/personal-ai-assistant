@@ -61,7 +61,7 @@ async def test_mock_success(git_repo: RepoInfo) -> None:
 async def test_mock_failure(git_repo: RepoInfo) -> None:
     backend = FakeBackend()
     task_id = backend.add_task(
-        instruction="this one should fail",
+        instruction="[mock:failure] this one should fail",
         granted_capabilities=["read_repo", "edit_branch", "run_tests"],
     )
     executor = build_executor(git_repo, backend, commands={"unit-tests": FAIL_CMD})
@@ -78,7 +78,7 @@ async def test_mock_failure(git_repo: RepoInfo) -> None:
 async def test_mock_timeout(git_repo: RepoInfo) -> None:
     backend = FakeBackend()
     task_id = backend.add_task(
-        instruction="please timeout now",
+        instruction="[mock:timeout] please timeout now",
         granted_capabilities=["read_repo", "edit_branch", "run_tests"],
         max_runtime_seconds=1,
     )
@@ -139,9 +139,9 @@ async def test_mock_mode_setting_overrides_instruction(git_repo: RepoInfo) -> No
     assert result.status is ResultStatus.FAILED
     assert "task.failed" in backend.event_types(task_id)
 
-    # And `auto` (the default) still honours the keyword, which scripts/e2e_demo.py relies on.
+    # And `auto` (the default) honours the leading tag, which scripts/e2e_demo.py relies on.
     task2 = backend.add_task(
-        instruction="Make this fail.",
+        instruction="[mock:failure] Make this fail.",
         granted_capabilities=["read_repo", "edit_branch", "run_tests"],
     )
     executor.settings.mock_mode = "auto"

@@ -38,6 +38,12 @@ class Device(SQLModel, table=True):
     public_key: str | None = None
     last_seen_at: str | None = None
     revoked_at: str | None = None
+    # Phase 6 (PUSH-01): silent-push registration. The token is a device
+    # address, never a credential, but it is still excluded from exports.
+    push_token: str | None = None
+    push_platform: str | None = None  # 'ios' | 'watchos'
+    push_environment: str | None = None  # 'sandbox' | 'production'
+    push_updated_at: str | None = None
 
 
 class DeviceSession(SQLModel, table=True):
@@ -48,6 +54,9 @@ class DeviceSession(SQLModel, table=True):
     refresh_token_hash: str
     expires_at: str
     revoked_at: str | None = None
+    # Phase 6: refresh-token lifetime and reuse detection (BUILD_SPEC §14).
+    refresh_expires_at: str | None = None
+    previous_refresh_hash: str | None = None
 
 
 class PairingCode(SQLModel, table=True):
@@ -69,6 +78,10 @@ class Worker(SQLModel, table=True):
     token_hash: str | None = None
     last_heartbeat: str | None = None
     revoked_at: str | None = None
+    # Phase 6: token rotation grace window and the server kill switch.
+    previous_token_hash: str | None = None
+    previous_token_expires_at: str | None = None
+    paused_at: str | None = None
 
 
 class Project(SQLModel, table=True):
@@ -204,6 +217,18 @@ class Artifact(SQLModel, table=True):
     created_at: str
 
 
+class AudioClip(SQLModel, table=True):
+    """A retained voice clip (only when AUDIO_RETENTION_SECONDS > 0); purged by
+    the scheduler together with its blob."""
+
+    __tablename__ = "audio_clips"
+    id: str = Field(primary_key=True)
+    device_id: str = Field(foreign_key="devices.id", index=True)
+    storage_key: str
+    size: int = Field(default=0)
+    created_at: str = Field(index=True)
+
+
 class Integration(SQLModel, table=True):
     __tablename__ = "integrations"
     id: str = Field(primary_key=True)
@@ -325,6 +350,29 @@ def _migrate(engine: Engine) -> None:
             conn.exec_driver_sql(
                 "ALTER TABLE artifacts ADD COLUMN size INTEGER NOT NULL DEFAULT 0"
             )
+
+        # Phase 6: session lifetimes, worker rotation/pause, push registration.
+        _add_missing(conn, "device_sessions", {
+            "refresh_expires_at": "TEXT", "previous_refresh_hash": "TEXT",
+        })
+        _add_missing(conn, "workers", {
+            "previous_token_hash": "TEXT", "previous_token_expires_at": "TEXT",
+            "paused_at": "TEXT",
+        })
+        _add_missing(conn, "devices", {
+            "push_token": "TEXT", "push_platform": "TEXT", "push_environment": "TEXT",
+            "push_updated_at": "TEXT",
+        })
+
+
+def _add_missing(conn, table: str, columns: dict[str, str]) -> None:  # noqa: ANN001
+    """``ALTER TABLE ADD COLUMN`` for each column the table lacks (nullable only)."""
+    existing = {row[1] for row in conn.exec_driver_sql(f"PRAGMA table_info({table})")}
+    if not existing:
+        return  # table does not exist yet; create_all made it with every column
+    for name, decl in columns.items():
+        if name not in existing:
+            conn.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
 
 
 def init_db(engine: Engine | None = None) -> None:

@@ -1,7 +1,8 @@
 """Deterministic mock adapter — the DEFAULT.
 
-Provable offline with no credentials. Three modes, selected by a job field or an
-instruction keyword:
+Provable offline with no credentials. Three modes, selected by ``WORKER_MOCK_MODE`` or
+(in ``auto`` mode) by an explicit ``[mock:failure]`` / ``[mock:timeout]`` tag at the start
+of the instruction (BUILD_SPEC §14; plain words like "failing" never change behaviour):
 
 * ``success``  — make a trivial edit on the worktree branch, emit analyzing/modifying/
   test_run.completed, return a ``completed`` result (worker captures the real diff and
@@ -32,19 +33,25 @@ MOCK_TEST_COMMAND_ID = "unit-tests"
 _MARKER_FILE = "AI_TASK_NOTES.md"
 
 
-def detect_mode(instruction: str, explicit: str | None = None) -> str:
-    """Pick success|failure|timeout from an explicit field or an instruction keyword.
+MODES = ("success", "failure", "timeout")
+# ``[mock:failure] …`` / ``[mock:timeout] …`` (``[mock:success]`` is accepted too). Only a
+# LEADING tag counts; the match is case-insensitive and tolerates leading whitespace.
+_TAG_RE = re.compile(r"^\s*\[mock:(success|failure|timeout)\]", re.IGNORECASE)
 
-    Keywords are matched as whole tokens, never substrings, so an ordinary word like
-    "change" (which contains "hang") does not accidentally select timeout mode.
+
+def detect_mode(instruction: str, explicit: str | None = None) -> str:
+    """Pick success|failure|timeout.
+
+    ``explicit`` (``WORKER_MOCK_MODE`` other than ``auto``) always wins and the instruction
+    is ignored. In ``auto`` mode only a leading ``[mock:<mode>]`` tag selects failure or
+    timeout; any other instruction — including ones that merely mention "fail", "hang" or
+    "timeout" — runs the success path.
     """
-    if explicit in {"success", "failure", "timeout"}:
-        return explicit  # type: ignore[return-value]
-    tokens = set(re.findall(r"[a-z0-9-]+", (instruction or "").lower()))
-    if tokens & {"timeout", "hang", "hangs"}:
-        return "timeout"
-    if tokens & {"fail", "fails", "failing", "failure", "non-zero"}:
-        return "failure"
+    if explicit in MODES:
+        return explicit
+    match = _TAG_RE.match(instruction or "")
+    if match:
+        return match.group(1).lower()
     return "success"
 
 

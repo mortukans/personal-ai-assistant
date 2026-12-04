@@ -20,6 +20,9 @@ dependencies = [
 # Pinned per BUILD_SPEC §12 (verified API: ClaudeSDKClient, ClaudeAgentOptions with
 # tools/allowed_tools/disallowed_tools/setting_sources/env/hooks, ResultMessage).
 claude = ["claude-agent-sdk>=0.2.189,<0.3"]
+# OS credential store for WORKER_TOKEN / ANTHROPIC_API_KEY (WORKER_SECRETS_BACKEND=keyring,
+# BUILD_SPEC §14). Optional: the default env/.env backend never imports it.
+keyring = ["keyring>=25"]
 dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.23",

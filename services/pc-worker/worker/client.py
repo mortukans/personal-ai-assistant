@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import random
 import uuid
+from dataclasses import dataclass
 
 import httpx
 
@@ -30,6 +31,19 @@ class BackendError(RuntimeError):
         super().__init__(f"backend returned {status}: {body[:300]}")
         self.status = status
         self.body = body
+
+    @property
+    def unauthorized(self) -> bool:
+        """The worker token was rejected (revoked, rotated past its grace, or wrong)."""
+        return self.status == 401
+
+
+@dataclass(frozen=True, slots=True)
+class HeartbeatStatus:
+    """``POST /v1/workers/{id}/heartbeat`` -> ``{"ok": true, "paused": bool}`` (BUILD_SPEC §14)."""
+
+    ok: bool = True
+    paused: bool = False
 
 
 class BackendClient:
@@ -115,12 +129,28 @@ class BackendClient:
 
     # -- worker API ----------------------------------------------------------
 
-    async def heartbeat(self, worker_id: str) -> bool:
+    async def heartbeat(self, worker_id: str) -> HeartbeatStatus:
+        """Heartbeat; the response carries the server kill switch (``paused``)."""
         resp = await self._request(
             "POST", f"/v1/workers/{worker_id}/heartbeat", expected=(200,)
         )
         data = resp.json() if resp.content else {}
-        return bool(data.get("ok", True))
+        if not isinstance(data, dict):
+            data = {}
+        return HeartbeatStatus(ok=bool(data.get("ok", True)), paused=bool(data.get("paused", False)))
+
+    async def rotate_token(self, worker_id: str) -> dict:
+        """``POST /v1/workers/{id}/token/rotate`` -> ``{worker_id, worker_token}``.
+
+        Authenticated with the CURRENT token; the backend keeps that one alive for a short
+        grace period (``WORKER_TOKEN_GRACE_SECONDS``, default 60) so the caller can store
+        the new one. Never retried: a retry after a lost response would rotate twice and
+        the first new token would be gone.
+        """
+        resp = await self._request(
+            "POST", f"/v1/workers/{worker_id}/token/rotate", retry=False, expected=(200,)
+        )
+        return resp.json()
 
     async def next_task(self, worker_id: str) -> ClaimedTask | None:
         """Long-poll claim. Returns a ClaimedTask (200) or None (204).

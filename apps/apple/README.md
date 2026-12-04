@@ -42,21 +42,24 @@ apps/apple/
 │  │  │  └─ SSEClient.swift       ← Server-Sent-Events for live task events (iOS)
 │  │  ├─ Auth/
 │  │  │  ├─ TokenStore.swift      ← KeychainTokenStore (Security) + InMemoryTokenStore
-│  │  │  └─ TokenProvider.swift   ← actor; one-refresh-at-a-time; self-refresh
+│  │  │  ├─ TokenProvider.swift   ← actor; one-refresh-at-a-time; self-refresh
+│  │  │  └─ DeviceKey.swift       ← P-256 device identity (CryptoKit) + Keychain / in-memory stores (§14)
 │  │  ├─ Voice/
 │  │  │  ├─ VoiceInput.swift         ← VoiceFallbackPolicy (VOICE-01, pure/testable)
 │  │  │  ├─ RecorderStopReason.swift ← manual vs cap auto-stop classification (pure/testable)
 │  │  │  └─ WatchMicFlow.swift       ← watch push-to-talk phase reducer (pure/testable)
 │  │  └─ Connectivity/
 │  │     ├─ WatchSnapshot.swift          ← opportunistic phone→watch snapshot type
-│  │     └─ WatchSnapshotPublisher.swift ← updateApplicationContext push (phone or watch)
+│  │     ├─ PendingSnapshotQueue.swift   ← pure "queue until WCSession activates" helper (§14)
+│  │     └─ WatchSnapshotPublisher.swift ← updateApplicationContext push; flushes the queue on activation
 │  └─ Tests/AssistantKitTests/
 │     ├─ Fixtures/ (coding-result / event-stream / task-create .json — copied from contracts/fixtures)
 │     ├─ Support/StubTransport.swift
 │     ├─ ModelCodableTests.swift  ├─ APIClientTests.swift  ├─ TaskStoreStateTests.swift
 │     ├─ VoiceFallbackTests.swift ├─ SubmissionPolicyTests.swift ├─ WatchSnapshotTests.swift
 │     ├─ PairingAndBackendURLTests.swift ├─ TransportErrorMappingTests.swift
-│     ├─ RecorderStopReasonTests.swift └─ WatchMicFlowTests.swift
+│     ├─ RecorderStopReasonTests.swift ├─ WatchMicFlowTests.swift
+│     ├─ DeviceKeyTests.swift └─ PendingSnapshotQueueTests.swift
 │
 ├─ iOS/                           ← iOS App target source (SwiftUI)
 │  ├─ App/ (AssistantApp @main, AppModel, RootView, PushDelegate)
@@ -213,6 +216,44 @@ the client itself calls `POST /v1/tasks` with its own fresh `client_request_id`
   tasks + pending approvals and plays the approval haptic when an approval id not seen before
   appears.
 
+### Hardening (Phase 6, BUILD_SPEC §14)
+
+- **Device key.** Both apps create a real CryptoKit **P-256** keypair on first pairing
+  (`DeviceKey.loadOrCreate`). Only the 32-byte private scalar is stored, as one Keychain generic
+  password under service `lv.assistant.device-key` (`AfterFirstUnlockThisDeviceOnly`, not
+  synchronizable — it never reaches iCloud Keychain). `pair/finish` sends `public_key` = base64 of
+  the 65-byte X9.63 (`0x04…`) public key, which the backend validates (422 otherwise) and
+  fingerprints (`public_key_fingerprint` = first 16 hex of SHA-256). Settings shows the local
+  fingerprint next to the server's. The backend does not verify signatures yet; `DeviceKey.sign`
+  is the hook. Sign-out and delete-me keep the key (it is an install identity, not a session).
+- **Push registration.** iOS calls `registerForRemoteNotifications()` at launch; the token
+  (`PushDelegate`) is sent to `PUT /v1/devices/{id}/push-token {token, platform: "ios",
+  environment}` once paired and again right after pairing; sign-out `DELETE`s it. The watch does
+  the same via `WKApplication.shared().registerForRemoteNotifications()` after pairing and
+  `WatchDelegate.didRegisterForRemoteNotifications(withDeviceToken:)` (`platform: "watchos"`).
+  `environment` is `sandbox` for `#if DEBUG` builds and `production` otherwise — TestFlight builds
+  are production-APNs builds, so this is correct for them. **Status quo of the project files:**
+  `iOS/Info.plist` has `UIBackgroundModes` = `remote-notification`, `fetch`; `watchOS/Info.plist`
+  has no `WKBackgroundModes`; `project.yml`/fastlane add **no** Push Notifications capability, so
+  there is no `aps-environment` entitlement and APNs currently answers with
+  `didFailToRegister…` — Settings → "APNs token" shows that honestly. Add the capability (and the
+  profile) and the flow works unchanged.
+- **Workers: pause / resume / remove.** Connections → swipe or long-press a worker row:
+  Pause → `POST /v1/workers/{id}/pause` (the row shows a **Paused** badge; the worker keeps
+  heartbeating but claims nothing), Resume → `/resume`, Remove → confirmation dialog →
+  `DELETE /v1/workers/{id}` (token revoked; in-flight tasks return to the queue). Every action
+  re-fetches the list; errors are shown under the section.
+- **Export / delete.** Settings → **Export my data** → `GET /v1/me/export` written to
+  `assistant-export-<yyyyMMdd-HHmmss>.json` in the temp directory and offered through a
+  `ShareLink` (nothing is shared without a tap). **Delete all my data** → confirmation →
+  `DELETE /v1/me` → local sign-out (tokens cleared, Onboarding shows). A refused delete says
+  "Nothing was deleted" and keeps the session.
+- **WatchConnectivity first snapshot.** A snapshot pushed before `WCSession` activation completes
+  is queued (newest only, `PendingSnapshotQueue`) and sent from `activationDidCompleteWith`; the
+  watch re-reads `receivedApplicationContext` on activation too.
+- **Tasks filter.** Local over the unfiltered store (`TaskStore.tasks(filteredBy:)`), covered by
+  `TaskStoreStateTests.testLocalFilterNeverTouchesTheUnfilteredList`.
+
 ### Build & test
 - Open the project in Xcode on a Mac; select the iOS or Watch scheme and Run.
 - Unit tests: `cd apps/apple/AssistantKit && swift test` (runs on the Mac host, no simulator), or run
@@ -264,13 +305,15 @@ the client itself calls `POST /v1/tasks` with its own fresh `client_request_id`
 | Area | Test file | IDs / invariants |
 |---|---|---|
 | Model Codable vs. contract fixtures | `ModelCodableTests` | enum raw values, capability→risk map, approval deny-on-expiry, unknown-event tolerance, `TaskDetail.artifacts` (default empty; diff found by `kind`; unknown kinds tolerated); `AssistantTurn` answer vs proposed task, `TaskCreate(from:)` fresh key, `TaskDetail.last_approval` + `decided_by`, `ConversationSummary` |
-| APIClient request building + 401 refresh | `APIClientTests` | **AUTH-02**; path/method/headers/body; query & event cursor; 409 conflict (**APR-01/02** surface); multipart upload shape; artifact list + raw-text fetch (UTF-8 with replacement, 404 → `.notFound`); `POST /v1/assistant/turns` body (`source`, optional `conversation_id`); `GET /v1/conversations` |
+| APIClient request building + 401 refresh | `APIClientTests` | **AUTH-02**; path/method/headers/body; query & event cursor; 409 conflict (**APR-01/02** surface); multipart upload shape; artifact list + raw-text fetch (UTF-8 with replacement, 404 → `.notFound`); `POST /v1/assistant/turns` body (`source`, optional `conversation_id`); `GET /v1/conversations`; `PUT`/`DELETE …/push-token` body + platform/environment; worker pause/resume/remove routes; `GET /v1/me/export` raw bytes; `DELETE /v1/me` |
 | Watch push-to-talk reducer | `WatchMicFlowTests` | auto-stop → transcribing; Confirm → sending; Retry → idle; answer vs proposed task; Run → creatingTask → taskCreated; Cancel → idle; offline/error honesty; recording only from resting phases |
 | Recorder stop classification | `RecorderStopReasonTests` | app stop = manual (not re-reported); cap = continue to transcription; failed finish = reported with no clip |
 | View-model state transitions | `TaskStoreStateTests` | drafted→submitted→executing→succeeded/failed; **no false success**; lossless event merge; **WATCH-02** offline keeps draft |
 | Voice fallback | `VoiceFallbackTests` | **VOICE-01** (granted/undetermined/denied/disabled/no-hardware) |
 | Submission honesty | `SubmissionPolicyTests` | **WATCH-02** at policy level |
 | Opportunistic snapshot | `WatchSnapshotTests` | WC application-context round trip (incl. optional `backendURL`), staleness, worker online window |
+| Device identity | `DeviceKeyTests` | public key = base64 of 65-byte X9.63 (`0x04`); stable across loads (in-memory store); corrupt blob replaced; fingerprint = 16 hex; sign/verify; old 32-byte stub rejected; `PairFinishRequest.public_key` shape |
+| WC first-snapshot queue | `PendingSnapshotQueueTests` | queued before activation, flushed after, newest-only, host no-op |
 | Backend URL + pairing input | `PairingAndBackendURLTests` | scheme/host validation, normalization, override persistence; pairing codes lowercased + trimmed |
 | Reachability copy | `TransportErrorMappingTests` | `.offline` only for no-network; unreachable host → "Can't reach host:port" |
 
@@ -283,8 +326,8 @@ the client itself calls `POST /v1/tasks` with its own fresh `client_request_id`
 - **APNs / PUSH-01 end-to-end** — silent-push delivery and background wake are device + APNs. The
   refetch *logic* (`handlePushRefetch` / `backgroundRefresh`) is present and deterministic; delivery
   is not unit-testable.
-- **PAIR-01 full flow** — depends on the live backend pairing endpoints and a real device keypair
-  (see the `DeviceKey` VERIFY item).
+- **PAIR-01 full flow** — depends on the live backend pairing endpoints; the device keypair itself
+  is real and host-tested (`DeviceKeyTests`), the Keychain store is device-only.
 - Live SSE streaming against a real server (the parser is covered indirectly; a socket is not).
 
 ---
@@ -299,14 +342,15 @@ the client itself calls `POST /v1/tasks` with its own fresh `client_request_id`
 - Replace **bundle-id / keychain-service / App-Group / background-session** placeholders
   (`com.example.assistant.*`, `group.com.example.assistant`, `com.example.assistant.watch.upload`).
 - `KeychainTokenStore(accessGroup:)` — only set if you intend a shared phone/watch session.
-- `PushDelegate.didRegisterForRemoteNotifications…` — register the device token with the backend once
-  a push-token endpoint exists (not in the current contract).
+- **Push Notifications capability** on both targets (`aps-environment`): not in `project.yml` or the
+  fastlane profiles yet. `PushDelegate` / `WatchDelegate` already register the token with
+  `PUT /v1/devices/{id}/push-token`; until the capability exists APNs refuses and Settings says so.
 
 ## 6. `// VERIFY:` items (confirm on-device or when the backend grows)
 
-- **Device keypair.** `OnboardingView.DeviceKey` / `WatchPairingView` use a stub public key. Replace
-  with CryptoKit `SecureEnclave.P256.Signing.PrivateKey` (fallback `P256`); send the base64 public
-  key, keep the private key in the Secure Enclave/Keychain.
+- **Device keypair** is a software P-256 key in the Keychain (`DeviceKey`). Moving it into the
+  Secure Enclave (`SecureEnclave.P256.Signing.PrivateKey`) is an optional follow-up: the public key
+  shape sent at pairing would not change.
 - **`presentAudioRecorderController`** lives on `WKInterfaceController`; using it from a pure SwiftUI
   watch app needs a hosted controller. We default to `WatchVoiceRecorder` (AVAudioRecorder); the
   presenter is provided for teams that add a `WKInterfaceController` host.
@@ -323,8 +367,8 @@ the client itself calls `POST /v1/tasks` with its own fresh `client_request_id`
 - **Diff rendering on device** (`DiffReviewView`) — the renderer is a lazy `List` of one `Text` per
   line (4000-line cap); confirm scrolling stays smooth on a large patch and that the per-row
   `listRowBackground` tint applies on iOS 17.
-- **Providers / export / delete** (`ConnectionsView`, `SettingsView`) — phase-3 integration connect
-  and data export/delete have no contract endpoints yet; buttons are present and disabled/stubbed.
+- **Providers** (`ConnectionsView`) — phase-3 integration connect has no contract endpoint yet;
+  buttons are present and disabled. Export/delete are wired (`GET /v1/me/export`, `DELETE /v1/me`).
 - **Watch auto-install** alongside the iOS app is "expected, verify on device" — not promised.
 
 ---

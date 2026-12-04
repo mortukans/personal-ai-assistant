@@ -22,6 +22,8 @@ Checks (all offline, no credentials):
      an assistant.query task is answered inline and never claimed
 
 Run from the repo root:  python scripts/e2e_demo.py      (exit 0 = all checks passed)
+Set E2E_PORT=<port> when something else (a live backend) already listens on 8077; the
+script refuses to run against a port that is in use.
 """
 
 from __future__ import annotations
@@ -44,7 +46,9 @@ WORKER_DIR = ROOT / "services" / "pc-worker"
 VAR = ROOT / "var"
 DEMO_REPO = VAR / "demo-repo"
 DEMO_ORIGIN = VAR / "demo-origin.git"  # bare remote: the only push target (Phase 5)
-PORT = 8077
+# E2E_PORT lets the demo run next to a live backend on 8077 (e.g. a paired PC's own
+# backend) without ever talking to it; the guard in main() refuses a port already in use.
+PORT = int(os.environ.get("E2E_PORT", "8077"))
 BASE = f"http://localhost:{PORT}"
 LEASE_SECONDS = 6  # short lease so the recovery drill finishes in seconds
 
@@ -104,6 +108,16 @@ def make_demo_repo() -> None:
     # that trips the 260-char limit unless the bare repo opts into long paths.
     git("config", "core.longpaths", "true", cwd=DEMO_ORIGIN)
     git("remote", "add", "origin", str(DEMO_ORIGIN), cwd=DEMO_REPO)
+
+
+def port_in_use(port: int) -> bool:
+    """True when something already listens on localhost:<port> (never reuse it: the demo
+    bootstraps dev identities and would pollute a real backend's database)."""
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.settimeout(0.5)
+        return sock.connect_ex(("127.0.0.1", port)) == 0
 
 
 def wait_health(timeout: float = 40.0) -> bool:
@@ -171,6 +185,10 @@ def main() -> int:
                 proc.kill()
 
     try:
+        if port_in_use(PORT):
+            print(f"  [FAIL] port {PORT} is already in use; refusing to run against a foreign "
+                  f"backend. Stop it or set E2E_PORT=<free port>.")
+            return 1
         print("1. Disposable git repo")
         make_demo_repo()
         check("git repo created with a committed passing test", (DEMO_REPO / ".git").is_dir())
@@ -296,13 +314,13 @@ def main() -> int:
 
         # --- C: truthful failure ------------------------------------------------
         print("9. Submit a failing task")
-        tf = submit("Make this fail.")
+        tf = submit("[mock:failure] Make this fail.")  # Phase 6: only the leading tag selects the mode
         df = poll_terminal(api, tf["id"])
         check("failing task reported failed truthfully", df.get("state") == "failed", f"state={df.get('state')}")
 
         # --- E: false-success guard --------------------------------------------
         print("10. A worker `task.completed` EVENT must not finalize a running task")
-        te = submit("Please hang for a while.", max_runtime=120)
+        te = submit("[mock:timeout] Please hang for a while.", max_runtime=120)
         running = poll_until(api, te["id"], {"running"}, timeout=30)
         ev = wapi.post(f"{BASE}/v1/tasks/{te['id']}/events", json={"type": "task.completed", "payload": {}})
         after = get_detail(api, te["id"])
@@ -315,13 +333,17 @@ def main() -> int:
         check("D: explicitly cancelled task ends canceled (JOB-03)", dc.get("state") == "canceled", f"state={dc.get('state')}")
 
         # --- H: runtime cap propagates to the worker ----------------------------
-        print("11. max_runtime_seconds=3 reaches the worker and is enforced")
+        # BUILD_SPEC §14: TaskCreate bounds max_runtime_seconds to 30..86400 (422 below), so
+        # the smallest cap the contract allows is 30 s; the point is "not the 1800 s default".
+        print("11. max_runtime_seconds=30 reaches the worker and is enforced")
         t0 = time.time()
-        th = submit("Please hang for a while.", max_runtime=3)
-        dh = poll_terminal(api, th["id"], timeout=45)
+        th = submit("[mock:timeout] Please hang for a while.", max_runtime=30)
+        check("H0: a 30 s cap is accepted by the contract", th.get("_status") == 201 and "id" in th,
+              f"status={th.get('_status')} body={ {k: v for k, v in th.items() if k != '_status'} if 'id' not in th else th['id']}")
+        dh = poll_terminal(api, th.get("id", ""), timeout=120) if "id" in th else {}
         elapsed = time.time() - t0
-        check("H: hanging task canceled by the 3s cap (not the 1800s default)",
-              dh.get("state") in ("canceled", "expired") and elapsed < 35,
+        check("H: hanging task canceled by the 30 s cap (not the 1800 s default)",
+              dh.get("state") in ("canceled", "expired") and elapsed < 90,
               f"state={dh.get('state')} elapsed={elapsed:.1f}s")
 
         # --- L: git_commit granted -> branch-local commit (Phase 3 edit retention) --
@@ -347,7 +369,7 @@ def main() -> int:
 
         # --- I: crash recovery drill (JOB-02, live) -----------------------------
         print("12. Kill the worker mid-task; scheduler re-queues; restarted worker finishes attempt 2")
-        ti = submit("Please hang for a while.", max_runtime=120)
+        ti = submit("[mock:timeout] Please hang for a while.", max_runtime=120)
         running = poll_until(api, ti["id"], {"running"}, timeout=30)
         stop(worker)
         worker = None

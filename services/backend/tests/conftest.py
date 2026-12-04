@@ -20,6 +20,7 @@ from app.config import get_settings
 from app.db import Device, User, Worker, init_db, set_engine
 from app.ids import iso, new_id
 from app.main import create_app
+from app.push import set_push_provider
 from app.security import issue_device_session, issue_worker_token
 
 os.environ["ENABLE_DEV_ROUTES"] = "true"
@@ -98,6 +99,7 @@ def _reset_process_globals():
     yield
     set_engine(None)
     set_blob_store(None)
+    set_push_provider(None)
 
 
 @pytest.fixture
@@ -124,3 +126,15 @@ def settings_env(monkeypatch):
 
 def new_uuid() -> str:
     return str(uuid.uuid4())
+
+
+def valid_public_key(seed: int = 7) -> str:
+    """base64 of a 65-byte X9.63-shaped P-256 point (0x04 || 32 || 32).
+
+    The backend validates the shape only (BUILD_SPEC §14), so a deterministic
+    stand-in is enough for tests; the apps send a real CryptoKit key.
+    """
+    import base64
+
+    raw = bytes([0x04]) + bytes((seed + i) % 256 for i in range(64))
+    return base64.b64encode(raw).decode("ascii")

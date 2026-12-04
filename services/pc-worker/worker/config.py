@@ -94,6 +94,9 @@ class Settings(BaseModel):
     backend_url: str = "http://localhost:8077"
     worker_token: str = ""
     worker_id: str = ""
+    # Where WORKER_TOKEN / ANTHROPIC_API_KEY come from: env (= process env + .env, the
+    # default) or keyring (the OS credential store, service "assistant-worker").
+    secrets_backend: str = "env"  # env | keyring
 
     claude_adapter: str = "mock"  # mock | claude_agent_sdk
     claude_model: str = "claude-opus-5-5"
@@ -234,6 +237,35 @@ def resolve_project_commands(settings: Settings) -> Settings:
 MOCK_MODES = ("auto", "success", "failure", "timeout")
 
 
+def _parse_secrets_backend(value: str) -> str:
+    from worker.security.keyring_store import SECRETS_BACKENDS
+
+    backend = (value or "env").strip().lower()
+    if backend not in SECRETS_BACKENDS:
+        raise ValueError(
+            f"WORKER_SECRETS_BACKEND must be one of {', '.join(SECRETS_BACKENDS)}; got {value!r}"
+        )
+    return backend
+
+
+def _read_keyring_secrets(env: dict[str, str]) -> dict[str, str]:
+    """Overlay the keyring-managed secrets onto ``env`` (BUILD_SPEC §14).
+
+    A value present in the credential store wins; a missing entry falls back to the
+    env/.env value so a half-migrated setup (token in the keyring, API key still in
+    ``.env``) keeps working. Raises :class:`KeyringUnavailable` when the package or a
+    usable backend is missing, so the worker refuses to start with a clear message.
+    """
+    from worker.security.keyring_store import KEYRING_SECRET_NAMES, get_secret
+
+    merged = dict(env)
+    for name in KEYRING_SECRET_NAMES:
+        stored = get_secret(name)
+        if stored:
+            merged[name] = stored
+    return merged
+
+
 def _parse_mock_mode(value: str) -> str:
     mode = (value or "auto").strip().lower()
     if mode not in MOCK_MODES:
@@ -253,6 +285,9 @@ def load_settings(
     if dotenv_path is not None:
         env.update(load_dotenv(dotenv_path))
     env.update(environ if environ is not None else os.environ)
+    secrets_backend = _parse_secrets_backend(env.get("WORKER_SECRETS_BACKEND", "env"))
+    if secrets_backend == "keyring":
+        env = _read_keyring_secrets(env)
 
     def get(key: str, default: str = "") -> str:
         return env.get(key, default)
@@ -275,6 +310,7 @@ def load_settings(
         backend_url=get("BACKEND_URL", "http://localhost:8077").rstrip("/"),
         worker_token=get("WORKER_TOKEN"),
         worker_id=get("WORKER_ID"),
+        secrets_backend=secrets_backend,
         claude_adapter=get("CLAUDE_ADAPTER", "mock") or "mock",
         claude_model=get("CLAUDE_MODEL", "claude-opus-5-5") or "claude-opus-5-5",
         anthropic_api_key=get("ANTHROPIC_API_KEY"),
