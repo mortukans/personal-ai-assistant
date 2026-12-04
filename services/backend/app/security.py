@@ -19,7 +19,38 @@ from sqlmodel import Session, select
 
 from .db import Device, DeviceSession, User, Worker, get_session
 from .errors import forbidden, unauthorized
-from .ids import is_past, iso, iso_in, new_id, opaque_token, token_hash
+from .ids import is_past, iso, iso_in, new_id, opaque_token, parse_iso, token_hash
+from .ids import now as utcnow
+
+# Persist device.last_seen_at at most this often per device (write throttle).
+LAST_SEEN_THROTTLE_SECONDS = 60
+
+
+def touch_last_seen(session: Session, device: Device) -> None:
+    """Persist ``last_seen_at`` on an authenticated read, throttled per device.
+
+    Commits immediately: read-only routes never commit, so without this the
+    value would be lost. Nothing else is pending in the session at this point
+    (dependencies run before the route body).
+    """
+    if device.last_seen_at:
+        age = (utcnow() - parse_iso(device.last_seen_at)).total_seconds()
+        if age < LAST_SEEN_THROTTLE_SECONDS:
+            return
+    device.last_seen_at = iso()
+    session.add(device)
+    session.commit()
+
+
+def revoke_device_sessions(session: Session, device: Device) -> None:
+    """Mark a device and every session it holds as revoked (no commit)."""
+    device.revoked_at = iso()
+    session.add(device)
+    for s in session.exec(
+        select(DeviceSession).where(DeviceSession.device_id == device.id)
+    ).all():
+        s.revoked_at = iso()
+        session.add(s)
 
 
 @dataclass
@@ -123,8 +154,7 @@ def require_device(
     user = session.get(User, device.user_id)
     if user is None:
         raise unauthorized("Unknown user")
-    device.last_seen_at = iso()
-    session.add(device)
+    touch_last_seen(session, device)
     return DeviceContext(user=user, device=device, session_row=sess)
 
 
@@ -159,8 +189,7 @@ def require_principal(
         if device is not None and device.revoked_at is None:
             user = session.get(User, device.user_id)
             if user is not None:
-                device.last_seen_at = iso()
-                session.add(device)
+                touch_last_seen(session, device)
                 return Principal(user_id=user.id, device=device)
     worker = session.exec(select(Worker).where(Worker.token_hash == thash)).first()
     if worker is not None and worker.revoked_at is None:

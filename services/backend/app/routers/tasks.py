@@ -3,14 +3,18 @@ events/result, and cancel."""
 
 from __future__ import annotations
 
+import asyncio
 import json
+import time
+from collections.abc import AsyncIterator, Awaitable, Callable
 
-from fastapi import APIRouter, Depends, Request, Response
+from fastapi import APIRouter, Depends, Header, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 from sqlmodel import Session
+from starlette.concurrency import run_in_threadpool
 
 from ..config import Settings, get_settings
-from ..db import get_session
+from ..db import Task, get_engine, get_session
 from ..logging_config import client_request_id_var, get_logger, log_event, task_id_var
 from ..policy import pending_approval_for_task
 from ..schemas import (
@@ -30,10 +34,14 @@ from ..security import (
     require_worker,
 )
 from ..tasks import service
+from ..tasks import state_machine as sm
 from ._common import caps, task_out
 
 router = APIRouter(tags=["tasks"])
 log = get_logger("tasks")
+
+SSE_POLL_SECONDS = 1.0
+SSE_HEARTBEAT_SECONDS = 15.0
 
 
 @router.get("/v1/tasks", response_model=list[dict])
@@ -102,8 +110,55 @@ def get_task(
     return _task_detail(session, task)
 
 
+def sse_frame(ev: dict) -> str:
+    return f"id: {ev['sequence']}\nevent: {ev['type']}\ndata: {json.dumps(ev)}\n\n"
+
+
+def _read_tail(task_id: str, after: int) -> tuple[list[dict], bool]:
+    """(new events after cursor, task is terminal) — one short-lived session."""
+    with Session(get_engine()) as session:
+        task = session.get(Task, task_id)
+        terminal = task is None or sm.is_terminal(task.state)
+        events = service.get_events(session, task_id, after)
+        return events, terminal
+
+
+async def sse_tail(
+    task_id: str,
+    after: int,
+    *,
+    poll_seconds: float = SSE_POLL_SECONDS,
+    heartbeat_seconds: float = SSE_HEARTBEAT_SECONDS,
+    is_disconnected: Callable[[], Awaitable[bool]] | None = None,
+) -> AsyncIterator[str]:
+    """Send events after the cursor, then tail new ones until the task is terminal.
+
+    Each DB read runs in the threadpool in a fresh session; between reads the
+    generator awaits, so the event loop is never blocked. A ``: keepalive``
+    comment goes out every ``heartbeat_seconds`` of silence. The stream ends
+    once the task is terminal (after its final events were sent) or the client
+    disconnects.
+    """
+    cursor = after
+    last_sent = time.monotonic()
+    while True:
+        events, terminal = await run_in_threadpool(_read_tail, task_id, cursor)
+        for ev in events:
+            cursor = ev["sequence"]
+            last_sent = time.monotonic()
+            yield sse_frame(ev)
+        if terminal:
+            return
+        if is_disconnected is not None and await is_disconnected():
+            return
+        if time.monotonic() - last_sent >= heartbeat_seconds:
+            last_sent = time.monotonic()
+            yield ": keepalive\n\n"
+        await asyncio.sleep(poll_seconds)
+
+
 @router.get("/v1/tasks/{id}/events")
-def get_events(
+async def get_events(
     id: str,
     request: Request,
     after: int = 0,
@@ -111,17 +166,15 @@ def get_events(
     session: Session = Depends(get_session),
 ):
     task = service.get_owned_task(session, id, ctx.user)
-    events = service.get_events(session, task.id, after)
     accept = request.headers.get("accept", "")
     if "text/event-stream" in accept:
-        def gen():
-            for ev in events:
-                yield f"id: {ev['sequence']}\nevent: {ev['type']}\ndata: {json.dumps(ev)}\n\n"
-            # Bounded stream for offline/test use; a real server stays open.
-            yield ": end-of-stream\n\n"
-
-        return StreamingResponse(gen(), media_type="text/event-stream")
-    return JSONResponse(content=events)
+        session.rollback()  # release the auth session's connection for the stream
+        return StreamingResponse(
+            sse_tail(task.id, after, is_disconnected=request.is_disconnected),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+    return JSONResponse(content=service.get_events(session, task.id, after))
 
 
 @router.post("/v1/tasks/{id}/events", response_model=EventOut, status_code=201)
@@ -146,10 +199,19 @@ def submit_result(
     ctx: WorkerContext = Depends(require_worker),
     session: Session = Depends(get_session),
     settings: Settings = Depends(get_settings),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ) -> TaskDetail:
+    """Finalize a task from the worker's machine-verified result.
+
+    Honours ``Idempotency-Key``: a repeat for the same task returns the same
+    detail and stores nothing new. A result for an already-terminal task is
+    likewise a no-op. Only this route finalizes a task (no false success).
+    """
     task = service.get_owned_task(session, id, _worker_as_owner(ctx))
     _assert_worker_owns(task, ctx)
-    service.submit_result(session, task, body.model_dump(), settings)
+    service.submit_result(
+        session, task, body.model_dump(), settings, idempotency_key=idempotency_key
+    )
     session.commit()
     return _task_detail(session, task)
 

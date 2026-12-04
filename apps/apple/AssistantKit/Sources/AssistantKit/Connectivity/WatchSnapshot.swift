@@ -11,6 +11,10 @@ public struct WatchSnapshot: Codable, Sendable, Hashable {
     public var pendingApprovalCount: Int
     public var recentTasks: [Item]
     public var workerOnline: Bool
+    /// The phone's backend base URL. The watch adopts it ONLY when it has no URL of its own yet
+    /// (a convenience for first run; the watch stays independent and its own setting wins after).
+    /// Optional so snapshots from older phone builds still decode.
+    public var backendURL: String?
 
     public struct Item: Codable, Sendable, Hashable, Identifiable {
         public var id: String
@@ -23,11 +27,12 @@ public struct WatchSnapshot: Codable, Sendable, Hashable {
     }
 
     public init(generatedAt: Date = Date(), pendingApprovalCount: Int = 0,
-                recentTasks: [Item] = [], workerOnline: Bool = false) {
+                recentTasks: [Item] = [], workerOnline: Bool = false, backendURL: String? = nil) {
         self.generatedAt = generatedAt
         self.pendingApprovalCount = pendingApprovalCount
         self.recentTasks = recentTasks
         self.workerOnline = workerOnline
+        self.backendURL = backendURL
     }
 
     /// Whether the snapshot is old enough that the watch should re-fetch before trusting it.

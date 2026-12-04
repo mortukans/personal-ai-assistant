@@ -2,17 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
-import secrets
 
 from fastapi import APIRouter, Depends, Response
 from sqlmodel import Session, select
+from starlette.concurrency import run_in_threadpool
 
 from ..audit import record_audit
 from ..config import Settings, get_settings
-from ..db import PairingCode, Worker, get_session
+from ..db import PairingCode, Worker, get_engine, get_session
 from ..errors import conflict, forbidden, not_found
-from ..ids import is_past, iso, iso_in, new_id
+from ..ids import is_past, iso, iso_in, new_id, normalize_code, pairing_challenge
 from ..schemas import (
     ClaimedTask,
     HeartbeatOut,
@@ -32,6 +33,11 @@ from ..tasks import service
 from ._common import caps, task_out
 
 router = APIRouter(tags=["workers"])
+
+# Long-poll bounds for GET /v1/workers/next-task (BUILD_SPEC §10).
+NEXT_TASK_WAIT_DEFAULT = 20
+NEXT_TASK_WAIT_MAX = 25
+NEXT_TASK_POLL_SECONDS = 1.0
 
 
 def _is_online(worker: Worker, settings: Settings) -> bool:
@@ -65,7 +71,7 @@ def worker_pair_start(
     session: Session = Depends(get_session),
     settings: Settings = Depends(get_settings),
 ) -> WorkerPairStartOut:
-    challenge = secrets.token_urlsafe(24)
+    challenge = pairing_challenge()
     row = PairingCode(
         code=challenge, user_id=ctx.user.id, kind="worker",
         expires_at=iso_in(settings.pairing_ttl), consumed_at=None,
@@ -81,7 +87,7 @@ def worker_pair_finish(
     body: WorkerPairFinish,
     session: Session = Depends(get_session),
 ) -> WorkerPairFinishOut:
-    code = session.get(PairingCode, body.pairing_challenge)
+    code = session.get(PairingCode, normalize_code(body.pairing_challenge))
     if code is None or code.kind != "worker":
         raise not_found("Unknown pairing challenge")
     if code.consumed_at is not None:
@@ -116,35 +122,61 @@ def heartbeat(
     return HeartbeatOut(ok=True)
 
 
+def _claim_once(worker_id: str, settings: Settings) -> ClaimedTask | None:
+    """One claim attempt in its own short-lived session (runs in a thread)."""
+    with Session(get_engine()) as session:
+        worker = session.get(Worker, worker_id)
+        if worker is None or worker.revoked_at is not None:
+            return None
+        outcome = service.claim_next_task(session, worker, settings)
+        if outcome is None:
+            session.rollback()
+            return None
+        task = outcome.task
+        claimed = ClaimedTask(
+            **task_out(task).model_dump(),
+            lease_expiry=outcome.lease.lease_expiry,
+            attempt=outcome.lease.attempt,
+            granted_capabilities=outcome.granted,
+            path_key=outcome.path_key,
+            max_runtime_seconds=task.max_runtime_seconds or service.DEFAULT_MAX_RUNTIME_SECONDS,
+            requires_review=bool(task.requires_review if task.requires_review is not None else 1),
+        )
+        session.commit()
+        return claimed
+
+
 @router.get("/v1/workers/next-task")
-def next_task(
+async def next_task(
     worker_id: str,
+    wait: int = NEXT_TASK_WAIT_DEFAULT,
     ctx: WorkerContext = Depends(require_worker),
     session: Session = Depends(get_session),
     settings: Settings = Depends(get_settings),
 ) -> Response:
-    """Long-poll claim. Returns a ClaimedTask (200) or 204 when none is queued.
+    """Long-poll claim: a ClaimedTask (200) or 204 once ``wait`` seconds pass.
 
-    (Single-shot claim; the worker re-polls. A production build would hold the
-    connection open; the lease semantics are identical.)
+    ``wait`` defaults to 20 s and is clamped to [0, 25]. Re-checks about once
+    per second without blocking the event loop; every check uses a fresh
+    short-lived session. Idle workers do not spin.
     """
     if worker_id != ctx.worker.id:
         raise forbidden("Worker id mismatch")
-    outcome = service.claim_next_task(session, ctx.worker, settings)
-    if outcome is None:
-        session.commit()
-        return Response(status_code=204)
-    base = task_out(outcome.task).model_dump()
-    claimed = ClaimedTask(
-        **base,
-        lease_expiry=outcome.lease.lease_expiry,
-        attempt=outcome.lease.attempt,
-        granted_capabilities=outcome.granted,
-        path_key=outcome.path_key,
-    )
-    session.commit()
-    return Response(
-        content=claimed.model_dump_json(),
-        media_type="application/json",
-        status_code=200,
-    )
+    # Release the auth session's connection before we start waiting.
+    session.rollback()
+
+    wait = max(0, min(wait, NEXT_TASK_WAIT_MAX))
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + wait
+    while True:
+        claimed = await run_in_threadpool(_claim_once, worker_id, settings)
+        if claimed is not None:
+            return Response(
+                content=claimed.model_dump_json(),
+                media_type="application/json",
+                status_code=200,
+            )
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            return Response(status_code=204)
+        await asyncio.sleep(min(NEXT_TASK_POLL_SECONDS, remaining))

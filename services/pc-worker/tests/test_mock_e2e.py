@@ -115,3 +115,35 @@ async def test_run_loop_claims_and_submits(git_repo: RepoInfo) -> None:
     assert backend.heartbeats >= 1
     submitted = next(iter(backend.results.values()))
     assert submitted["status"] == "completed"
+    # The loop long-polls with ?wait=<poll_timeout_seconds> and pauses ~1 s on 204
+    # (not a hot 0.1 s spin): in ~1 s of idling after the job there are few polls.
+    assert all(w == "1" for w in backend.next_task_waits)
+    assert worker.idle_pause_seconds == 1.0
+    assert len(backend.next_task_waits) <= 4
+
+
+@pytest.mark.asyncio
+async def test_mock_mode_setting_overrides_instruction(git_repo: RepoInfo) -> None:
+    """WORKER_MOCK_MODE=failure forces failure mode even for a 'success' instruction."""
+    backend = FakeBackend()
+    task_id = backend.add_task(
+        instruction="implement the trivial change",
+        granted_capabilities=["read_repo", "edit_branch", "run_tests"],
+    )
+    executor = build_executor(git_repo, backend, commands={"unit-tests": SUCCESS_CMD})
+    executor.settings.mock_mode = "failure"
+    claimed = ClaimedTask.model_validate(backend._claimed(task_id))
+
+    result = await executor.execute(claimed)
+
+    assert result.status is ResultStatus.FAILED
+    assert "task.failed" in backend.event_types(task_id)
+
+    # And `auto` (the default) still honours the keyword, which scripts/e2e_demo.py relies on.
+    task2 = backend.add_task(
+        instruction="Make this fail.",
+        granted_capabilities=["read_repo", "edit_branch", "run_tests"],
+    )
+    executor.settings.mock_mode = "auto"
+    result2 = await executor.execute(ClaimedTask.model_validate(backend._claimed(task2)))
+    assert result2.status is ResultStatus.FAILED

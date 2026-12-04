@@ -45,7 +45,16 @@ class Settings(BaseSettings):
     pairing_ttl: int = 300
     approval_ttl: int = 300
 
-    enable_dev_routes: bool = True
+    # Scheduler backstops (BUILD_SPEC §10). A task left ``queued`` longer than
+    # ``queued_ttl_seconds`` expires; a claimed/running task is expired once it
+    # exceeds its ``max_runtime_seconds`` plus ``runtime_grace_seconds``.
+    queued_ttl_seconds: int = 86400
+    runtime_grace_seconds: int = 120
+
+    # DEV ONLY: exposes POST /v1/auth/dev/bootstrap (mints credentials with no
+    # pairing). Off by default; the operator CLI (python -m app.cli) is the
+    # supported first-run path.
+    enable_dev_routes: bool = False
 
     def resolve(self, value: str) -> Path:
         """Resolve a possibly-relative path under services/backend/."""

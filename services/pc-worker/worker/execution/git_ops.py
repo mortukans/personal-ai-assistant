@@ -69,13 +69,29 @@ class GitOps:
     def add_worktree(self, repo: str, worktree_path: str, branch: str, base: str = "HEAD") -> None:
         self._run(["-C", repo, "worktree", "add", "-b", branch, worktree_path, base])
 
-    def remove_worktree(self, repo: str, worktree_path: str) -> None:
-        # ``--force`` discards the throwaway worktree; it never touches the main branch.
+    def remove_worktree(
+        self, repo: str, worktree_path: str, *, delete_branch: str | None = None
+    ) -> None:
+        """Remove the worktree; optionally delete the branch that was created for it.
+
+        ``--force`` discards the throwaway worktree; it never touches the main branch.
+        ``delete_branch`` is the worker's own ``ai/task-…`` branch; deleting it is a
+        local-only operation and is only requested for failed/canceled attempts.
+        """
         try:
             self._run(["-C", repo, "worktree", "remove", "--force", worktree_path])
         except GitError:
             # Prune registration if the directory was already removed out from under us.
             self._run(["-C", repo, "worktree", "prune"])
+        if delete_branch:
+            self._run(["-C", repo, "branch", "-D", delete_branch])
+
+    def branch_exists(self, repo: str, branch: str) -> bool:
+        try:
+            self._run(["-C", repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"])
+        except GitError:
+            return False
+        return True
 
     # -- change capture (staging only; NOT a commit) -------------------------
 

@@ -6,11 +6,10 @@ from fastapi import APIRouter, Depends, Response
 from sqlmodel import Session, select
 
 from ..audit import record_audit
-from ..db import Device, DeviceSession, get_session
+from ..db import Device, get_session
 from ..errors import not_found
-from ..ids import iso
 from ..schemas import DeviceOut
-from ..security import DeviceContext, require_device
+from ..security import DeviceContext, require_device, revoke_device_sessions
 
 router = APIRouter(tags=["devices"])
 
@@ -40,13 +39,7 @@ def revoke_device(
     # Owner-scoped: a device of another user is reported as not found (no leak).
     if device is None or device.user_id != ctx.user.id:
         raise not_found("Device not found")
-    device.revoked_at = iso()
-    session.add(device)
-    for s in session.exec(
-        select(DeviceSession).where(DeviceSession.device_id == device_id)
-    ).all():
-        s.revoked_at = iso()
-        session.add(s)
+    revoke_device_sessions(session, device)
     record_audit(
         session, action="device.revoke", outcome="ok",
         actor_id=ctx.device.id, resource_id=device_id,

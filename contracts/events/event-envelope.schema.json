@@ -15,7 +15,7 @@
         "task.created", "task.validated", "task.queued", "task.claimed",
         "task.started", "task.progress", "task.analyzing", "task.modifying",
         "task.test_run.completed", "task.awaiting_approval", "task.approval.decided",
-        "task.diff.ready", "task.completed", "task.failed", "task.canceled"
+        "task.diff.ready", "task.completed", "task.failed", "task.canceled", "task.expired"
       ]
     },
     "occurred_at": { "type": "string", "format": "date-time" },

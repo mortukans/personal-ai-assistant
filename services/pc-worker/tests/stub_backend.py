@@ -27,6 +27,10 @@ class FakeBackend:
         self.results: dict[str, dict[str, Any]] = {}
         self.result_submissions: list[str] = []  # idempotency keys seen (incl. duplicates)
         self.heartbeats: int = 0
+        self.fail_heartbeats: bool = False  # make every heartbeat return 503
+        self.next_task_waits: list[str | None] = []  # ?wait= values seen on next-task
+        self.pair_challenge: str | None = None  # lowercase; None = accept any
+        self.pair_requests: list[dict[str, Any]] = []
         self._seq: dict[str, int] = {}
         self.fail_result_times: int = 0  # force N transient 503s on result submit
 
@@ -49,6 +53,7 @@ class FakeBackend:
             "granted_capabilities": overrides.pop("granted_capabilities", []),
             "path_key": overrides.pop("path_key", "p-test"),
             "max_runtime_seconds": overrides.pop("max_runtime_seconds", 1800),
+            "requires_review": overrides.pop("requires_review", True),
             "pending_approval": overrides.pop("pending_approval", None),
         }
         task.update(overrides)
@@ -60,6 +65,9 @@ class FakeBackend:
     def cancel_task(self, task_id: str) -> None:
         self.tasks[task_id]["state"] = "canceled"
 
+    def set_state(self, task_id: str, state: str) -> None:
+        self.tasks[task_id]["state"] = state
+
     def event_types(self, task_id: str) -> list[str]:
         return [e["type"] for e in self.events.get(task_id, [])]
 
@@ -68,11 +76,26 @@ class FakeBackend:
     def handler(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
         method = request.method
+        if method == "POST" and path == "/v1/workers/pair/finish":
+            body = json.loads(request.content or b"{}")
+            self.pair_requests.append(body)
+            challenge = body.get("pairing_challenge", "")
+            if self.pair_challenge is not None and challenge != self.pair_challenge:
+                return httpx.Response(
+                    404, json={"error": {"code": "not_found", "message": "unknown challenge"}}
+                )
+            return httpx.Response(
+                200, json={"worker_id": "w-paired", "worker_token": "wtok-" + uuid.uuid4().hex}
+            )
+
         if method == "POST" and path.endswith("/heartbeat"):
             self.heartbeats += 1
+            if self.fail_heartbeats:
+                return httpx.Response(503, json={"error": {"code": "down", "message": "no"}})
             return httpx.Response(200, json={"ok": True})
 
         if method == "GET" and path == "/v1/workers/next-task":
+            self.next_task_waits.append(request.url.params.get("wait"))
             if not self.queue:
                 return httpx.Response(204)
             task_id = self.queue.pop(0)

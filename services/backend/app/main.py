@@ -6,10 +6,13 @@ secrets for log redaction, and mounts every router. ``GET /health`` is public.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import uuid
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
+from starlette.concurrency import run_in_threadpool
 
 from . import __version__
 from .config import get_settings
@@ -35,6 +38,7 @@ from .routers import (
     tasks,
     workers,
 )
+from .tasks import scheduler
 
 log = get_logger("app")
 
@@ -48,8 +52,19 @@ async def lifespan(app: FastAPI):
         register_secret(getattr(settings, name, ""))
     settings.blob_path.mkdir(parents=True, exist_ok=True)
     init_db()
+    # One synchronous pass before serving (crash recovery), then the loop.
+    try:
+        await run_in_threadpool(scheduler.run_tick, settings)
+    except Exception:  # noqa: BLE001 - never block startup on a tick failure
+        log.exception("initial scheduler tick failed")
+    loop_task = asyncio.create_task(scheduler.scheduler_loop(settings))
     log.info("backend ready on port %s", settings.backend_port)
-    yield
+    try:
+        yield
+    finally:
+        loop_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await loop_task
 
 
 def create_app() -> FastAPI:

@@ -66,6 +66,26 @@ async def _noop() -> None:
     return None
 
 
+def test_config_new_phase2_settings() -> None:
+    settings = load_settings(
+        environ={
+            "WORKER_MOCK_MODE": "Failure",
+            "WORKER_IDLE_PAUSE_SECONDS": "0.25",
+            "WORKER_HEARTBEAT_FAILURES_TO_CANCEL": "5",
+        },
+        dotenv_path=None,
+    )
+    assert settings.mock_mode == "failure"
+    assert settings.idle_pause_seconds == 0.25
+    assert settings.heartbeat_failures_to_cancel == 5
+    defaults = load_settings(environ={}, dotenv_path=None)
+    assert defaults.mock_mode == "auto"
+    assert defaults.idle_pause_seconds == 1.0
+    assert defaults.heartbeat_failures_to_cancel == 3
+    with pytest.raises(ValueError):
+        load_settings(environ={"WORKER_MOCK_MODE": "random"}, dotenv_path=None)
+
+
 def test_config_masks_secrets() -> None:
     settings = load_settings(
         environ={

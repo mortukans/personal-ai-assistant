@@ -58,6 +58,8 @@ class MockCodingAgent:
         self._cancel.set()
 
     async def run(self, job: CodingJob, policy: ProjectPolicy, emit: EmitFn) -> CodingResult:
+        if self._cancel.is_set():
+            return self._canceled(job)
         if job.mode == "timeout":
             return await self._run_timeout(job, emit)
         return await self._run_edit(job, policy, emit, failing=job.mode == "failure")
@@ -83,6 +85,11 @@ class MockCodingAgent:
             )
             await emit(WorkerEvent(EventType.MODIFYING, {"files": [_MARKER_FILE]}))
         # else: read-only analysis — no modifications (CODE-05).
+
+        if self._cancel.is_set():
+            # Cancelled (runtime cap / backend cancel / kill switch): never start the
+            # test command once we have been told to stop.
+            return self._canceled(job)
 
         result = await job.workspace.run_command(MOCK_TEST_COMMAND_ID)
         passed, failed = (1, 0) if result.ok else (0, 1)
@@ -113,6 +120,10 @@ class MockCodingAgent:
         except TimeoutError:
             pass
         # Reaching here means we were cancelled cooperatively.
+        return self._canceled(job)
+
+    @staticmethod
+    def _canceled(job: CodingJob) -> CodingResult:
         return CodingResult(
             task_id=job.task_id,
             status=ResultStatus.CANCELED,

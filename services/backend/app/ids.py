@@ -55,6 +55,21 @@ def nonce() -> str:
     return secrets.token_urlsafe(16)
 
 
+def pairing_code() -> str:
+    """Human-shaped device pairing code: ``xxxx-xxxx-xxxx`` lowercase hex."""
+    return "-".join(secrets.token_hex(2) for _ in range(3))
+
+
+def pairing_challenge() -> str:
+    """Worker pairing challenge: 32 lowercase hex chars (case-insensitive input)."""
+    return secrets.token_hex(16)
+
+
+def normalize_code(value: str) -> str:
+    """Codes/challenges are case-insensitive: strip + lowercase user input."""
+    return value.strip().lower()
+
+
 def action_hash(canonical: str) -> str:
     """Hash of the exact action/command string shown to the approver."""
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()

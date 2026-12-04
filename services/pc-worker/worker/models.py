@@ -120,7 +120,10 @@ class ClaimedTask(BaseModel):
     attempt: int = 1
     granted_capabilities: list[str] = Field(default_factory=list)
     path_key: str | None = None
-    max_runtime_seconds: int = 1800
+    # The user's runtime cap; the worker enforces it. Defaults mirror TaskCreate.
+    max_runtime_seconds: int = Field(default=1800, ge=1)
+    # Whether the result must be reviewed by a human; reported back as review_required.
+    requires_review: bool = True
 
 
 class TaskDetail(BaseModel):

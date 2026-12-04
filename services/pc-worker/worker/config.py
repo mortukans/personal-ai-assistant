@@ -62,8 +62,16 @@ class Settings(BaseModel):
 
     killswitch_file: str = ""
 
-    poll_timeout_seconds: int = 25
+    # Mock adapter mode: auto = pick from instruction keywords; otherwise force one mode
+    # and ignore the instruction entirely.
+    mock_mode: str = "auto"  # auto | success | failure | timeout
+
+    poll_timeout_seconds: int = 25  # sent as ?wait=<s> on next-task (server caps at 25)
+    idle_pause_seconds: float = 1.0  # pause after a 204 before polling again
     heartbeat_seconds: int = 15
+    # Consecutive heartbeat failures after which the running job is canceled (the
+    # backend will have recovered the lease and re-queued the task by then).
+    heartbeat_failures_to_cancel: int = 3
     max_log_bytes: int = 1_048_576
     http_retries: int = 4
 
@@ -112,6 +120,16 @@ def _parse_project_commands(value: str) -> dict[str, dict[str, list[str]]]:
     return out
 
 
+MOCK_MODES = ("auto", "success", "failure", "timeout")
+
+
+def _parse_mock_mode(value: str) -> str:
+    mode = (value or "auto").strip().lower()
+    if mode not in MOCK_MODES:
+        raise ValueError(f"WORKER_MOCK_MODE must be one of {', '.join(MOCK_MODES)}; got {value!r}")
+    return mode
+
+
 def load_settings(
     environ: dict[str, str] | None = None,
     dotenv_path: str | os.PathLike[str] | None = ".env",
@@ -135,6 +153,13 @@ def load_settings(
         except ValueError:
             return default
 
+    def get_float(key: str, default: float) -> float:
+        raw = env.get(key, "")
+        try:
+            return float(raw) if raw != "" else default
+        except ValueError:
+            return default
+
     return Settings(
         backend_url=get("BACKEND_URL", "http://localhost:8077").rstrip("/"),
         worker_token=get("WORKER_TOKEN"),
@@ -146,8 +171,11 @@ def load_settings(
         projects=_parse_projects(get("WORKER_PROJECTS")),
         project_commands=_parse_project_commands(get("WORKER_PROJECT_COMMANDS")),
         killswitch_file=get("WORKER_KILLSWITCH_FILE"),
+        mock_mode=_parse_mock_mode(get("WORKER_MOCK_MODE", "auto")),
         poll_timeout_seconds=get_int("WORKER_POLL_TIMEOUT_SECONDS", 25),
+        idle_pause_seconds=get_float("WORKER_IDLE_PAUSE_SECONDS", 1.0),
         heartbeat_seconds=get_int("WORKER_HEARTBEAT_SECONDS", 15),
+        heartbeat_failures_to_cancel=get_int("WORKER_HEARTBEAT_FAILURES_TO_CANCEL", 3),
         max_log_bytes=get_int("WORKER_MAX_LOG_BYTES", 1_048_576),
         http_retries=get_int("WORKER_HTTP_RETRIES", 4),
     )

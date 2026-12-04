@@ -3,19 +3,40 @@ protection, and deny-on-expiry."""
 
 from __future__ import annotations
 
+from typing import Literal
+
 from fastapi import APIRouter, Depends
 from sqlmodel import Session
 
 from ..audit import record_audit
 from ..db import Approval, Task, get_session
 from ..errors import forbidden, not_found
-from ..policy import decide_approval
+from ..policy import decide_approval, list_approvals_for_owner
 from ..schemas import ApprovalDecision, ApprovalOut
 from ..security import DeviceContext, require_device
 from ..tasks import service
 from ..tasks import state_machine as sm
 
 router = APIRouter(tags=["approvals"])
+
+
+def approval_out(a: Approval) -> ApprovalOut:
+    return ApprovalOut(
+        id=a.id, task_id=a.task_id, action_summary=a.action_summary,
+        action_hash=a.action_hash, risk_level=a.risk_level,
+        expires_at=a.expires_at, nonce=a.nonce,
+        decision=a.decision, decided_at=a.decided_at,
+    )
+
+
+@router.get("/v1/approvals", response_model=list[ApprovalOut])
+def list_approvals(
+    status: Literal["pending", "decided", "all"] = "pending",
+    ctx: DeviceContext = Depends(require_device),
+    session: Session = Depends(get_session),
+) -> list[ApprovalOut]:
+    """The caller's approvals across tasks. Default: pending AND unexpired."""
+    return [approval_out(a) for a in list_approvals_for_owner(session, ctx.user.id, status)]
 
 
 @router.post("/v1/approvals/{id}/decision", response_model=ApprovalOut)
@@ -55,9 +76,4 @@ def decide(
         actor_id=ctx.device.id, resource_id=approval.id, detail={"decision": body.decision},
     )
     session.commit()
-    return ApprovalOut(
-        id=approval.id, task_id=approval.task_id, action_summary=approval.action_summary,
-        action_hash=approval.action_hash, risk_level=approval.risk_level,
-        expires_at=approval.expires_at, nonce=approval.nonce,
-        decision=approval.decision, decided_at=approval.decided_at,
-    )
+    return approval_out(approval)

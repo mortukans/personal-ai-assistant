@@ -59,9 +59,17 @@ _DEFAULT_CODES = {
 
 
 def install_error_handlers(app: FastAPI) -> None:
+    # Local import: app.tasks.service imports this module (avoid a cycle).
+    from .tasks.state_machine import IllegalTransition
+
     @app.exception_handler(ApiError)
     async def _api_error(_req: Request, exc: ApiError) -> JSONResponse:
         return JSONResponse(status_code=exc.status, content=_body(exc.code, exc.message))
+
+    @app.exception_handler(IllegalTransition)
+    async def _illegal_transition(_req: Request, exc: IllegalTransition) -> JSONResponse:
+        # BUILD_SPEC §10: an illegal transition is a 409, never a 500.
+        return JSONResponse(status_code=409, content=_body("conflict", str(exc)))
 
     @app.exception_handler(StarletteHTTPException)
     async def _http_error(_req: Request, exc: StarletteHTTPException) -> JSONResponse:

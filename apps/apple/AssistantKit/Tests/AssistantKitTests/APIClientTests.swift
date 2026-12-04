@@ -120,6 +120,34 @@ final class APIClientTests: XCTestCase {
         }
     }
 
+    func testPendingApprovalsListRequestAndDecode() async throws {
+        let store = InMemoryTokenStore(TokenPair(deviceId: "d1", accessToken: "AT", refreshToken: "RT", expiresIn: 3600))
+        let stub = StubTransport()
+        let (client, _) = makeClient(store: store, transport: stub)
+        stub.enqueue(status: 200, json: #"[{"id":"a1","task_id":"t1","action_summary":"git push ai/task-1 to origin","action_hash":"h","risk_level":"git_write","expires_at":"2099-01-01T00:00:00Z","nonce":"n1","decision":null,"decided_at":null}]"#)
+        let approvals = try await client.pendingApprovals()
+        XCTAssertEqual(approvals.map(\.id), ["a1"])
+        XCTAssertTrue(approvals[0].isActionable())
+        let req = try XCTUnwrap(stub.lastRequest)
+        XCTAssertEqual(req.httpMethod, "GET")
+        XCTAssertEqual(req.url?.path, "/v1/approvals")
+        XCTAssertEqual(req.url?.query, "status=pending")
+        XCTAssertEqual(req.value(forHTTPHeaderField: "Authorization"), "Bearer AT")
+    }
+
+    func testStartWorkerPairingIsAuthenticatedPostAndDecodesChallenge() async throws {
+        let store = InMemoryTokenStore(TokenPair(deviceId: "d1", accessToken: "AT", refreshToken: "RT", expiresIn: 3600))
+        let stub = StubTransport()
+        let (client, _) = makeClient(store: store, transport: stub)
+        stub.enqueue(status: 200, json: #"{"pairing_challenge":"wpc-abc123","expires_at":"2026-12-04T12:10:00Z"}"#)
+        let start = try await client.startWorkerPairing()
+        XCTAssertEqual(start.pairingChallenge, "wpc-abc123")
+        let req = try XCTUnwrap(stub.lastRequest)
+        XCTAssertEqual(req.httpMethod, "POST")
+        XCTAssertEqual(req.url?.path, "/v1/workers/pair/start")
+        XCTAssertEqual(req.value(forHTTPHeaderField: "Authorization"), "Bearer AT")
+    }
+
     func testMultipartTranscriptionRequestShape() async throws {
         let store = InMemoryTokenStore(TokenPair(deviceId: "d1", accessToken: "AT", refreshToken: "RT", expiresIn: 3600))
         let stub = StubTransport()

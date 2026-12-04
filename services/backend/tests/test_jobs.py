@@ -105,13 +105,17 @@ def test_job_04_events_reconnect_after_cursor(env: Env):
     assert [e["sequence"] for e in after4] == [5]
     assert after4[0]["type"] == "task.analyzing"
 
-    # SSE variant returns the same events as a stream.
+    # SSE variant streams the same events (id: = sequence) and, since the stream
+    # stays open until a terminal state, we cancel first so it closes.
+    env.client.post(f"/v1/tasks/{tid}/cancel", headers=Env.dev_headers(creds))
     sse = env.client.get(
         f"/v1/tasks/{tid}/events?after=0",
         headers={**Env.dev_headers(creds), "Accept": "text/event-stream"},
     )
     assert sse.status_code == 200
-    assert "task.created" in sse.text
+    assert sse.headers["content-type"].startswith("text/event-stream")
+    assert "id: 1\nevent: task.created\n" in sse.text
+    assert "event: task.canceled\n" in sse.text
 
 
 # --- JOB-02 -----------------------------------------------------------------

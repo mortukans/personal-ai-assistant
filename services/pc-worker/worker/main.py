@@ -37,8 +37,11 @@ from worker.security.killswitch import KillSwitch
 
 log = logging.getLogger("pc_worker")
 
-# Terminal task states that mean "stop running this job".
-_CANCEL_STATES = {"canceled", "expired"}
+# Task states that mean "stop running this job" (BUILD_SPEC §10): the backend has
+# canceled it, expired it, or marked it failed (e.g. an approval was rejected).
+_STOP_STATES = {"canceled", "expired", "failed"}
+
+PAIR_HINT = "run `python -m worker.pair <challenge> --write-env .env` first"
 
 
 def _utcnow() -> datetime:
@@ -84,6 +87,14 @@ class JobExecutor:
     workspace_manager: WorkspaceManager
     adapter_factory: Callable[[], CodingAgent] | None = None
     cancel_poll_seconds: float = 2.0
+    killswitch: KillSwitch | None = None
+    # Set by the run loop (e.g. heartbeat failures) to stop whatever job is running.
+    _external_cancel_reason: str | None = None
+
+    def request_cancel(self, reason: str) -> None:
+        """Ask the currently running job (if any) to stop; picked up by the poller."""
+        if self._external_cancel_reason is None:
+            self._external_cancel_reason = reason
 
     def _make_adapter(self) -> CodingAgent:
         if self.adapter_factory is not None:
@@ -120,30 +131,60 @@ class JobExecutor:
             granted_capabilities=granted,
             workspace_roots=tuple(self.settings.workspace_roots),
             allowed_commands=self._resolve_commands(claimed),
-            requires_review=True,
+            requires_review=claimed.requires_review,
             max_runtime_seconds=claimed.max_runtime_seconds,
             push_authorized=push_authorized,
         )
 
+    def _mock_mode(self, instruction: str) -> str:
+        explicit = None if self.settings.mock_mode == "auto" else self.settings.mock_mode
+        return detect_mode(instruction, explicit=explicit)
+
     async def execute(self, claimed: ClaimedTask) -> CodingResult:
-        granted = _capabilities(claimed.granted_capabilities)
-        repo_path = self.workspace_manager.resolve_repo_path(
-            claimed.path_key, claimed.project_id
-        )
-        push_ok = await self._push_authorized(claimed, granted)
-        policy = self.build_policy(claimed, repo_path, granted, push_ok)
-        workspace = self.workspace_manager.prepare(
-            claimed.id, claimed.project_id or "", claimed.path_key, policy
-        )
+        """Run one claimed task to a submitted, machine-verified result.
+
+        Every failure path — including workspace/git preparation — ends in a
+        ``POST …/result`` so the backend never waits on a job that died silently.
+        """
+        self._external_cancel_reason = None
+        idem = f"result-{claimed.id}-{claimed.attempt}"
 
         async def emit(event: WorkerEvent) -> None:
             with contextlib.suppress(BackendError):
                 await self.client.post_event(claimed.id, event)
 
+        granted = _capabilities(claimed.granted_capabilities)
+        try:
+            repo_path = self.workspace_manager.resolve_repo_path(
+                claimed.path_key, claimed.project_id
+            )
+            push_ok = await self._push_authorized(claimed, granted)
+            policy = self.build_policy(claimed, repo_path, granted, push_ok)
+            workspace = self.workspace_manager.prepare(
+                claimed.id,
+                claimed.project_id or "",
+                claimed.path_key,
+                policy,
+                attempt=claimed.attempt,
+            )
+        except Exception as exc:  # noqa: BLE001 - report prepare failure as a failed result
+            log.exception("workspace preparation failed for task %s", claimed.id)
+            failed = CodingResult(
+                task_id=claimed.id,
+                status=ResultStatus.FAILED,
+                project_id=claimed.project_id,
+                summary="workspace preparation failed",
+                review_required=claimed.requires_review,
+                error=f"workspace preparation failed: {exc}",
+            )
+            await emit(WorkerEvent(EventType.FAILED, {"error": failed.error}))
+            await self.client.submit_result(claimed.id, failed, idempotency_key=idem)
+            return failed
+
         adapter = self._make_adapter()
-        canceled = False
         adapter_error: str | None = None
         proposal: CodingResult | None = None
+        result: CodingResult | None = None
 
         try:
             await emit(WorkerEvent(EventType.STARTED, {"attempt": claimed.attempt}))
@@ -151,7 +192,7 @@ class JobExecutor:
                 task_id=claimed.id,
                 project_id=claimed.project_id or "",
                 instruction=claimed.instruction,
-                mode=detect_mode(claimed.instruction),
+                mode=self._mock_mode(claimed.instruction),
                 branch=workspace.branch,
                 max_runtime_seconds=claimed.max_runtime_seconds,
                 workspace=workspace,
@@ -164,10 +205,11 @@ class JobExecutor:
                     timeout=max(claimed.max_runtime_seconds, 1),
                 )
             except TimeoutError:
-                canceled = True
-                workspace.request_cancel()
+                # Tell the adapter to stop BEFORE anything it relies on is torn down.
+                # wait_for has already cancelled the adapter task, which killed any
+                # child process tree it was awaiting (CommandRunner.run).
                 await adapter.cancel()
-                adapter_error = "runtime cap exceeded; job canceled"
+                workspace.request_cancel("runtime cap exceeded; job canceled")
             except Exception as exc:  # noqa: BLE001 - surface adapter failure truthfully
                 adapter_error = f"adapter error: {exc}"
                 log.exception("adapter raised for task %s", claimed.id)
@@ -176,28 +218,34 @@ class JobExecutor:
                 with contextlib.suppress(asyncio.CancelledError):
                     await poller
 
-            if workspace.cancel_event.is_set():
-                canceled = True
-
-            result = self._verify(claimed, workspace, policy, proposal, canceled, adapter_error)
+            result = self._verify(claimed, workspace, policy, proposal, adapter_error)
             await self._emit_terminal(emit, workspace, result)
-            await self.client.submit_result(
-                claimed.id, result, idempotency_key=f"result-{claimed.id}-{claimed.attempt}"
-            )
+            await self.client.submit_result(claimed.id, result, idempotency_key=idem)
             return result
         finally:
-            self.workspace_manager.cleanup(workspace)
+            keep = result is not None and result.status is ResultStatus.COMPLETED
+            self.workspace_manager.cleanup(workspace, keep_branch=keep)
 
     async def _poll_for_cancel(self, task_id: str, workspace, adapter: CodingAgent) -> None:
+        """Stop the job when the backend, the kill switch, or the run loop says so."""
         while True:
             await asyncio.sleep(self.cancel_poll_seconds)
-            try:
-                detail = await self.client.get_task(task_id)
-            except BackendError:
-                continue
-            if detail.state in _CANCEL_STATES:
-                workspace.request_cancel()
+            reason: str | None = None
+            if self.killswitch is not None and self.killswitch.engaged():
+                reason = "canceled: local kill switch engaged"
+            elif self._external_cancel_reason is not None:
+                reason = f"canceled: {self._external_cancel_reason}"
+            else:
+                try:
+                    detail = await self.client.get_task(task_id)
+                except BackendError:
+                    continue
+                if detail.state in _STOP_STATES:
+                    reason = f"canceled: backend task state is {detail.state!r}"
+            if reason is not None:
+                log.warning("stopping task %s: %s", task_id, reason)
                 await adapter.cancel()
+                workspace.request_cancel(reason)
                 return
 
     def _verify(
@@ -206,7 +254,6 @@ class JobExecutor:
         workspace,
         policy: ProjectPolicy,
         proposal: CodingResult | None,
-        canceled: bool,
         adapter_error: str | None,
     ) -> CodingResult:
         """Build the authoritative result from real git/test evidence.
@@ -217,9 +264,11 @@ class JobExecutor:
         diff = workspace.capture_diff()
         test_results: list[TestResult] = workspace.recorded_results
         any_test_failed = any(tr.exit_code != 0 for tr in test_results)
+        canceled = workspace.cancel_event.is_set()
 
         if canceled:
             status = ResultStatus.CANCELED
+            adapter_error = adapter_error or workspace.cancel_reason or "canceled"
         elif adapter_error is not None or any_test_failed:
             status = ResultStatus.FAILED
         elif proposal is not None and proposal.status is ResultStatus.FAILED:
@@ -278,19 +327,35 @@ class Worker:
         )
         self.workspace_manager = WorkspaceManager(settings)
         self.killswitch = KillSwitch(file_path=settings.killswitch_file)
-        self.executor = JobExecutor(settings, self.client, self.workspace_manager)
+        self.executor = JobExecutor(
+            settings, self.client, self.workspace_manager, killswitch=self.killswitch
+        )
         self._stop = asyncio.Event()
         # concurrency = 1 per workspace (repo path)
         self._repo_locks: dict[str, asyncio.Lock] = {}
-        self.idle_pause_seconds = 0.1
+        # After a 204 the server already held the long-poll open; this is only a
+        # breather so a short/misconfigured server timeout can't become a hot loop.
+        self.idle_pause_seconds = max(float(settings.idle_pause_seconds), 0.0)
+        self.heartbeat_failures = 0
 
     def stop(self) -> None:
         self._stop.set()
 
     async def _heartbeat_loop(self) -> None:
+        limit = max(int(self.settings.heartbeat_failures_to_cancel), 1)
         while not self._stop.is_set():
-            with contextlib.suppress(BackendError):
+            try:
                 await self.client.heartbeat(self.settings.worker_id)
+                self.heartbeat_failures = 0
+            except BackendError as exc:
+                self.heartbeat_failures += 1
+                log.warning("heartbeat failed (%d/%d): %s", self.heartbeat_failures, limit, exc)
+                if self.heartbeat_failures == limit:
+                    # The lease is as good as lost: the backend will recover and
+                    # re-queue the task, so stop working on it to avoid a split brain.
+                    self.executor.request_cancel(
+                        f"{limit} consecutive heartbeat failures; lease presumed lost"
+                    )
             try:
                 await asyncio.wait_for(
                     self._stop.wait(), timeout=self.settings.heartbeat_seconds
@@ -307,9 +372,7 @@ class Worker:
 
     async def run(self) -> None:
         if not self.settings.worker_token or not self.settings.worker_id:
-            raise RuntimeError(
-                "WORKER_TOKEN and WORKER_ID must be set (run the pairing helper first)."
-            )
+            raise RuntimeError(f"WORKER_TOKEN and WORKER_ID must be set: {PAIR_HINT}.")
         log.info("pc-worker starting: %s", self.settings.masked())
         heartbeat = asyncio.ensure_future(self._heartbeat_loop())
         try:
@@ -325,9 +388,7 @@ class Worker:
                     await asyncio.sleep(2)
                     continue
                 if claimed is None:
-                    # 204: the server already held the long-poll open. A short idle
-                    # pause yields the loop and avoids a hot spin if the poll returns
-                    # instantly (e.g. a misconfigured/short server timeout).
+                    # 204 after the server-side long-poll (?wait=) expired.
                     await asyncio.sleep(self.idle_pause_seconds)
                     continue
                 await self._dispatch(claimed)
@@ -354,9 +415,9 @@ class Worker:
                         task_id=claimed.id,
                         status=ResultStatus.FAILED,
                         error=str(exc),
-                        review_required=True,
+                        review_required=claimed.requires_review,
                     ),
-                    idempotency_key=f"result-{claimed.id}-reject",
+                    idempotency_key=f"result-{claimed.id}-{claimed.attempt}",
                 )
             return
         async with self._lock_for(repo_path):
@@ -372,6 +433,8 @@ def main() -> None:
         format='{"level":"%(levelname)s","logger":"%(name)s","msg":"%(message)s"}',
     )
     settings = load_settings()
+    if not settings.worker_token or not settings.worker_id:
+        raise SystemExit(f"WORKER_TOKEN and WORKER_ID are not set; {PAIR_HINT}.")
     worker = Worker(settings)
     try:
         asyncio.run(worker.run())

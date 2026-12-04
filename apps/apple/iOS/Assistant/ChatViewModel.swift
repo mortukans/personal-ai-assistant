@@ -14,10 +14,11 @@ final class ChatViewModel: ObservableObject {
 
     let recorder = AudioRecorder(maxDuration: 30)
     private let api: APIClient
-    private let voiceEnabled: Bool
+    /// Read live on every evaluation so the Settings toggle applies immediately (never captured once).
+    private let voiceEnabled: @MainActor () -> Bool
     private var player: AVAudioPlayer?
 
-    init(api: APIClient, voiceEnabled: Bool) {
+    init(api: APIClient, voiceEnabled: @escaping @MainActor () -> Bool) {
         self.api = api
         self.voiceEnabled = voiceEnabled
     }
@@ -32,7 +33,7 @@ final class ChatViewModel: ObservableObject {
 
     func refreshVoiceMode() {
         voiceMode = VoiceFallbackPolicy.mode(permission: AudioRecorder.currentPermission(),
-                                             voiceFeatureEnabled: voiceEnabled)
+                                             voiceFeatureEnabled: voiceEnabled())
     }
 
     // MARK: - Text send
@@ -64,7 +65,7 @@ final class ChatViewModel: ObservableObject {
         switch voiceMode {
         case .requestPermission:
             let granted = await AudioRecorder.requestPermission()
-            voiceMode = VoiceFallbackPolicy.mode(permission: granted, voiceFeatureEnabled: voiceEnabled)
+            voiceMode = VoiceFallbackPolicy.mode(permission: granted, voiceFeatureEnabled: voiceEnabled())
             if granted == .granted { try? recorder.start() }
         case .voiceAvailable:
             do { try recorder.start() }

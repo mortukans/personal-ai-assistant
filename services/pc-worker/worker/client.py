@@ -45,10 +45,12 @@ class BackendClient:
         self.poll_timeout_seconds = poll_timeout_seconds
         self.max_retries = max_retries
         headers = {
-            "Authorization": f"Bearer {worker_token}",
             "User-Agent": "pc-worker/0.1",
             "Accept": "application/json",
         }
+        # Pairing runs before a token exists; the pair route is unauthenticated.
+        if worker_token:
+            headers["Authorization"] = f"Bearer {worker_token}"
         # A generous read timeout covers the long-poll; connect timeout stays short.
         timeout = httpx.Timeout(
             connect=10.0,
@@ -119,11 +121,15 @@ class BackendClient:
         return bool(data.get("ok", True))
 
     async def next_task(self, worker_id: str) -> ClaimedTask | None:
-        """Long-poll claim. Returns a ClaimedTask (200) or None (204)."""
+        """Long-poll claim. Returns a ClaimedTask (200) or None (204).
+
+        ``wait`` asks the server to hold the request open for up to that many seconds
+        (BUILD_SPEC §10: default 20, max 25) so an idle worker does not spin.
+        """
         resp = await self._request(
             "GET",
             "/v1/workers/next-task",
-            params={"worker_id": worker_id},
+            params={"worker_id": worker_id, "wait": int(self.poll_timeout_seconds)},
             expected=(200, 204),
         )
         if resp.status_code == 204 or not resp.content:
@@ -164,11 +170,15 @@ class BackendClient:
     async def pair_finish(
         self, pairing_challenge: str, name: str, platform: str, capabilities: list[str]
     ) -> dict:
+        """``POST /v1/workers/pair/finish`` -> ``{worker_id, worker_token}``.
+
+        Challenges are case-insensitive (BUILD_SPEC §10); normalise before sending.
+        """
         resp = await self._request(
             "POST",
             "/v1/workers/pair/finish",
             json={
-                "pairing_challenge": pairing_challenge,
+                "pairing_challenge": pairing_challenge.strip().lower(),
                 "name": name,
                 "platform": platform,
                 "capabilities": capabilities,

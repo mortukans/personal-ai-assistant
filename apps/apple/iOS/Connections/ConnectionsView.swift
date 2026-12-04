@@ -4,10 +4,23 @@ import AssistantKit
 /// Connections: providers (phase-3 integration stubs), workers (heartbeat/version), devices.
 struct ConnectionsView: View {
     @EnvironmentObject private var model: AppModel
+    @State private var showDevicePairing = false
+    @State private var showWorkerPairing = false
 
     var body: some View {
         NavigationStack {
             List {
+                Section("Pair") {
+                    Button { showDevicePairing = true } label: {
+                        Label("Pair another device", systemImage: "applewatch.radiowaves.left.and.right")
+                    }
+                    Button { showWorkerPairing = true } label: {
+                        Label("Pair a PC", systemImage: "desktopcomputer")
+                    }
+                    Text("This iPhone mints the short-lived codes; the other device or PC must use the same backend URL (\(model.config.baseURL.absoluteString)).")
+                        .font(.caption2).foregroundStyle(.secondary)
+                }
+
                 Section("Workers") {
                     if model.workers.isEmpty { Text("No workers paired.").foregroundStyle(.secondary) }
                     ForEach(model.workers) { worker in
@@ -57,6 +70,12 @@ struct ConnectionsView: View {
             }
             .navigationTitle("Connections")
             .refreshable { await model.refreshAll() }
+            .sheet(isPresented: $showDevicePairing, onDismiss: { Task { await model.refreshAll() } }) {
+                DevicePairingCodeView().environmentObject(model)
+            }
+            .sheet(isPresented: $showWorkerPairing, onDismiss: { Task { await model.refreshAll() } }) {
+                WorkerPairingChallengeView().environmentObject(model)
+            }
         }
     }
 

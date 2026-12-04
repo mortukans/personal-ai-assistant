@@ -25,11 +25,20 @@ public final class TaskStore: ObservableObject {
 
     // MARK: - Lists & details
 
+    /// Refresh the list. `tasks` is the UNFILTERED source of truth: an unfiltered fetch replaces
+    /// it, a filtered fetch (`status`) only merges its rows in by id, so a filter in one screen can
+    /// never clobber the list another screen shows (review finding 3.1).
     public func refreshTasks(status: TaskState? = nil) async {
         isLoading = true; defer { isLoading = false }
         do {
             let fetched = try await client.tasks(status: status)
-            self.tasks = fetched.sorted { $0.updatedAt > $1.updatedAt }
+            if status == nil {
+                self.tasks = fetched.sorted { $0.updatedAt > $1.updatedAt }
+            } else {
+                var byID = Dictionary(tasks.map { ($0.id, $0) }, uniquingKeysWith: { _, new in new })
+                for t in fetched { byID[t.id] = t }
+                self.tasks = byID.values.sorted { $0.updatedAt > $1.updatedAt }
+            }
             self.lastError = nil
         } catch let e as APIError {
             self.lastError = e
@@ -74,25 +83,41 @@ public final class TaskStore: ObservableObject {
         eventsByID[id] = bySeq.values.sorted { $0.sequence < $1.sequence }
     }
 
+    /// Whether the task is in a terminal state according to what we last fetched from the server.
+    public func isTerminal(_ id: String) -> Bool {
+        if let d = detailByID[id] { return d.task.state.isTerminal }
+        return tasks.first { $0.id == id }?.state.isTerminal ?? false
+    }
+
     // MARK: - Live stream (iOS). Resumes from the cursor, lossless.
 
-    public func startStreaming(_ id: String, sse: SSEClient) {
+    /// Follows the task until it is terminal or `stopStreaming` is called. The SSE stream is
+    /// long-lived (server tails new events until terminal); whenever it ends or errors and the task
+    /// is not yet terminal, we re-sync from the authoritative detail (+ events after our cursor),
+    /// wait `reconnectDelay`, and reconnect from the cursor — no events lost, none duplicated
+    /// (BUILD_SPEC §4/§10). Polling the detail is the fallback the server contract asks for.
+    public func startStreaming(_ id: String, sse: SSEClient, reconnectDelay: Duration = .seconds(3)) {
         stopStreaming(id)
-        let cursor = lastSequence(for: id)
         streamTasks[id] = Task { [weak self] in
             guard let self else { return }
-            do {
-                for try await event in sse.stream(taskId: id, after: cursor) {
-                    if Task.isCancelled { break }
-                    self.merge(events: [event], for: id)
-                    if event.type == .completed || event.type == .failed || event.type == .canceled {
-                        // Terminal event: refresh the authoritative detail (result/branch).
-                        await self.loadDetail(id)
+            while !Task.isCancelled {
+                let cursor = self.lastSequence(for: id)
+                do {
+                    for try await event in sse.stream(taskId: id, after: cursor) {
+                        if Task.isCancelled { return }
+                        self.merge(events: [event], for: id)
+                        if event.type == .completed || event.type == .failed || event.type == .canceled {
+                            // Terminal event: refresh the authoritative detail (result/branch).
+                            await self.loadDetail(id)
+                        }
                     }
+                } catch {
+                    // Stream dropped (network, 401, server restart): fall through to re-sync.
                 }
-            } catch {
-                // Stream dropped: fall back to a polling catch-up from our cursor.
-                await self.loadEvents(id)
+                if Task.isCancelled || self.isTerminal(id) { return }
+                await self.loadDetail(id)   // detail + events after our cursor
+                if Task.isCancelled || self.isTerminal(id) { return }
+                do { try await Task.sleep(for: reconnectDelay) } catch { return }
             }
         }
     }

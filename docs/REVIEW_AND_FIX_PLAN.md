@@ -8,6 +8,12 @@ The build is real but not yet usable: the backend↔worker loop works under test
 
 The MVP being targeted (from the blueprint): pair the phone and watch → speak on the watch → transcript → task → PC worker runs it → status/diff/tests on the phone → cancel or approve gated actions → reopening either app reconstructs truthful state → no false success.
 
+## Status
+
+- **Phase 1 — done** (2026-12-04, branch `review/mvp-fix-plan`): URL entry before pairing (iOS + watch), `app.cli pair-code`, Pair-another-device / Pair-a-PC, `worker.pair`, lowercase codes, dev routes off, Tailscale-HTTPS path documented in `docs/FIRST_RUN.md`.
+- **Phase 2 — done** (same): result-only finalization, state-machine edges, scheduler, SSE tail, approvals list, atomic claim/ownership/sequence, `ClaimedTask` fields, long-poll, idempotency, worker stop states/kill switch/heartbeat cancel, per-attempt branches, process-tree kill. Verified: backend 56, worker 62, e2e 20/20 with a live crash-recovery drill.
+- Phases 3–6 — not started.
+
 ## What blocks real use (P0)
 
 | # | Finding | Where | Why it blocks |

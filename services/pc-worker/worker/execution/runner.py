@@ -13,6 +13,7 @@ on Windows a Job-less best-effort kill via ``taskkill /T`` is used, falling back
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import signal
 import subprocess
@@ -97,6 +98,15 @@ class CommandRunner:
                     await asyncio.wait_for(comm, timeout=5)
                 except (TimeoutError, ProcessLookupError):
                     pass
+        except asyncio.CancelledError:
+            # The awaiting task was cancelled (e.g. the orchestrator's runtime cap
+            # fired via ``asyncio.wait_for``). Never leak the child: kill the whole
+            # tree, reap it, then propagate the cancellation.
+            self._kill_tree(proc)
+            comm.cancel()
+            with contextlib.suppress(Exception, asyncio.CancelledError):
+                await asyncio.wait_for(proc.wait(), timeout=5)
+            raise
         finally:
             if cancel_task is not None and not cancel_task.done():
                 cancel_task.cancel()

@@ -121,6 +121,10 @@ class Task(SQLModel, table=True):
     requires_review: int | None = None  # 0/1
     created_at: str
     updated_at: str
+    # Atomic per-task event sequence allocator (== seq of the last event).
+    next_seq: int = Field(default=0)
+    # When the current attempt was claimed; the runtime backstop measures from it.
+    claimed_at: str | None = None
 
 
 class TaskEvent(SQLModel, table=True):
@@ -157,6 +161,15 @@ class Approval(SQLModel, table=True):
     decision: str | None = None  # 'approved' | 'rejected' | None
     decided_at: str | None = None
     decided_by: str | None = None  # device_id
+
+
+class ResultIdempotency(SQLModel, table=True):
+    """Remembers (task_id, Idempotency-Key) for POST /v1/tasks/{id}/result."""
+
+    __tablename__ = "result_idempotency"
+    task_id: str = Field(primary_key=True, foreign_key="tasks.id")
+    key: str = Field(primary_key=True)
+    recorded_at: str
 
 
 class Artifact(SQLModel, table=True):
@@ -250,8 +263,31 @@ def set_engine(engine: Engine | None) -> None:
     _engine = engine
 
 
+def _migrate(engine: Engine) -> None:
+    """Additive migrations for columns added after a DB was first created.
+
+    ``create_all`` only creates missing tables; existing ``var/assistant.db``
+    files need the new ``tasks`` columns added in place.
+    """
+    with engine.begin() as conn:
+        cols = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(tasks)")}
+        if "next_seq" not in cols:
+            conn.exec_driver_sql(
+                "ALTER TABLE tasks ADD COLUMN next_seq INTEGER NOT NULL DEFAULT 0"
+            )
+            # Seed the allocator from the events already stored.
+            conn.exec_driver_sql(
+                "UPDATE tasks SET next_seq = (SELECT COALESCE(MAX(seq), 0) "
+                "FROM task_events WHERE task_events.task_id = tasks.id)"
+            )
+        if "claimed_at" not in cols:
+            conn.exec_driver_sql("ALTER TABLE tasks ADD COLUMN claimed_at TEXT")
+
+
 def init_db(engine: Engine | None = None) -> None:
-    SQLModel.metadata.create_all(engine or get_engine())
+    engine = engine or get_engine()
+    SQLModel.metadata.create_all(engine)
+    _migrate(engine)
 
 
 def get_session() -> Iterator[Session]:

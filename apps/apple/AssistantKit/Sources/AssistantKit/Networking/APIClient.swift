@@ -72,6 +72,11 @@ public final class APIClient: Sendable {
     public func workers() async throws -> [Worker] {
         try await request(.GET, "/v1/workers", decode: [Worker].self)
     }
+    /// `POST /v1/workers/pair/start` — owner-authenticated. Returns the challenge the PC completes
+    /// with `python -m worker.pair <challenge>`.
+    public func startWorkerPairing() async throws -> WorkerPairStartResponse {
+        try await request(.POST, "/v1/workers/pair/start", decode: WorkerPairStartResponse.self)
+    }
 
     // MARK: - Projects
 
@@ -112,6 +117,13 @@ public final class APIClient: Sendable {
     }
 
     // MARK: - Approvals
+
+    /// `GET /v1/approvals?status=pending` — this user's pending, unexpired approvals across tasks.
+    /// Lets Home/watch show approvals without opening every task (BUILD_SPEC §10 live updates).
+    public func pendingApprovals() async throws -> [Approval] {
+        let q = [URLQueryItem(name: "status", value: "pending")]
+        return try await request(.GET, "/v1/approvals", query: q, decode: [Approval].self)
+    }
 
     /// `POST /v1/approvals/{id}/decision`. A 409 means the approval was stale/expired/replayed
     /// (APR-01/APR-02) and is surfaced as `.conflict` — the UI must re-fetch, never assume success.

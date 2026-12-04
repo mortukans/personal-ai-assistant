@@ -2,9 +2,14 @@ import SwiftUI
 import AssistantKit
 
 /// Tasks: list with filters. Tapping a row opens the detail (timeline/events/logs/diff/stop/retry).
+/// The filter is applied locally over the store's unfiltered list, and the list refreshes every
+/// ~10 s while visible and whenever the app returns to the foreground (BUILD_SPEC §10 live updates).
 struct TasksView: View {
     @EnvironmentObject private var model: AppModel
+    @Environment(\.scenePhase) private var scenePhase
     @State private var filter: TaskState?
+
+    private static let refreshInterval: Duration = .seconds(10)
 
     private var filtered: [AssistantTask] {
         guard let filter else { return model.taskStore.tasks }
@@ -34,8 +39,23 @@ struct TasksView: View {
                     }
                 }
             }
-            .refreshable { await model.taskStore.refreshTasks(status: filter) }
-            .task { await model.taskStore.refreshTasks() }
+            // Always refresh the unfiltered source of truth; the filter is local (finding 3.1).
+            .refreshable { await model.taskStore.refreshTasks() }
+            // `.task` is cancelled by SwiftUI when the view disappears, so the loop never outlives it
+            // and never double-fires (one loop per appearance).
+            .task { await autoRefresh() }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active { Task { await model.taskStore.refreshTasks() } }
+            }
+        }
+    }
+
+    private func autoRefresh() async {
+        await model.taskStore.refreshTasks()
+        while !Task.isCancelled {
+            do { try await Task.sleep(for: Self.refreshInterval) } catch { return }
+            if Task.isCancelled { return }
+            await model.taskStore.refreshTasks()
         }
     }
 }
