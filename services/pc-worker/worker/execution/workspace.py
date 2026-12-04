@@ -64,6 +64,7 @@ class Workspace:
     _commands: CommandAllowlist
     _secrets: SecretsPolicy
     cancel_event: asyncio.Event = field(default_factory=asyncio.Event)
+    cancel_reason: str | None = None
     _recorded: list[TestResult] = field(default_factory=list)
 
     # -- adapter-facing surface ---------------------------------------------
@@ -125,7 +126,9 @@ class Workspace:
     def capture_diff(self) -> DiffCapture:
         return self._git.capture_diff(self.worktree_path)
 
-    def request_cancel(self) -> None:
+    def request_cancel(self, reason: str = "canceled") -> None:
+        if self.cancel_reason is None:
+            self.cancel_reason = reason
         self.cancel_event.set()
 
 
@@ -161,10 +164,21 @@ class WorkspaceManager:
         project_id: str,
         path_key: str | None,
         policy: ProjectPolicy,
+        attempt: int = 1,
     ) -> Workspace:
+        """Create an isolated worktree on a fresh ``ai/task-<id>-a<attempt>`` branch.
+
+        The branch is per attempt so a retried task never collides with a branch a
+        previous (completed) attempt left behind. Raises :class:`WorkspaceError` /
+        :class:`GitError`; the executor reports those as a ``failed`` result.
+        """
         repo_path = self.resolve_repo_path(path_key, project_id)
         base_head = self.git.rev_parse_head(repo_path)
-        branch = f"ai/task-{_branch_suffix(task_id)}"
+        branch = f"ai/task-{_branch_suffix(task_id)}-a{max(int(attempt), 1)}"
+        if self.git.branch_exists(repo_path, branch):
+            raise WorkspaceError(
+                f"branch {branch!r} already exists in {repo_path}; refusing to reuse it"
+            )
         worktree_path = tempfile.mkdtemp(prefix="pcw-worktree-")
         # git worktree add refuses a pre-existing non-empty dir; remove the temp dir first.
         shutil.rmtree(worktree_path, ignore_errors=True)
@@ -189,8 +203,22 @@ class WorkspaceManager:
             ),
         )
 
-    def cleanup(self, workspace: Workspace) -> None:
+    def cleanup(self, workspace: Workspace, *, keep_branch: bool = False) -> None:
+        """Tear down the worktree.
+
+        ``keep_branch=True`` (used for a ``completed`` attempt) leaves the
+        ``ai/task-…`` branch in the repo so the edits survive the worktree removal;
+        the diff is captured on the branch's index, not committed, so the branch
+        points at ``base_head`` and the staged changes live only in the worktree —
+        until Phase 3 adds artifact upload (and a worker-identity commit) this is
+        the only trace a completed attempt leaves. Failed/canceled attempts delete
+        the branch so a retry starts clean.
+        """
         try:
-            self.git.remove_worktree(workspace.repo_path, workspace.worktree_path)
+            self.git.remove_worktree(
+                workspace.repo_path,
+                workspace.worktree_path,
+                delete_branch=None if keep_branch else workspace.branch,
+            )
         finally:
             shutil.rmtree(workspace.worktree_path, ignore_errors=True)

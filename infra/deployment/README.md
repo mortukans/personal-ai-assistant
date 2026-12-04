@@ -27,13 +27,27 @@ Backend and worker both at home. Only viable with a tunnel or reverse proxy that
 ### B. Small hosted backend + home PC worker (recommended)
 The backend is the only internet-facing component, on a small host with TLS. The home PC runs the worker, which dials out to the backend; no inbound path to the PC exists. Backend uptime is independent of the PC being on, so the phone/Watch can still queue tasks and see state while the PC is off (tasks wait in `queued`; see [runbooks](../../docs/runbooks.md)). Back up the SQLite DB and `var/blobs` ([backup guide](../backup/README.md)).
 
-### C. Tailscale-only
-Backend and worker reachable only over a tailnet. Smallest exposure. Caveat: the Watch is an independent app that networks directly; whether it can join your tailnet is unverified, so do not choose C if Watch-without-phone use matters. Verify on device first.
+### C. Tailscale-only (the supported path for the current build)
+Backend and worker reachable only over a tailnet. Smallest exposure. **Serve it over HTTPS** — the
+apps ship no ATS exceptions, so a plain `http://` tailnet hostname is refused by iOS/watchOS:
+
+```powershell
+tailscale serve --bg 8077      # TLS for https://<pc-name>.<tailnet>.ts.net -> localhost:8077
+```
+
+(or `tailscale cert` + uvicorn `--ssl-certfile/--ssl-keyfile`). The full first-run sequence —
+mint the first pairing code with `python -m app.cli pair-code`, pair the phone, mint codes for the
+Watch and PC from the phone — is in [docs/FIRST_RUN.md](../../docs/FIRST_RUN.md). Keep
+`ENABLE_DEV_ROUTES=false` (the default) on anything reachable from a network.
+
+Caveat: the Watch is an independent app that networks directly; whether it can join your tailnet
+(Tailscale has no watchOS client, so the Watch depends on the phone's Wi-Fi/VPN sharing) is
+unverified. Do not choose C if Watch-without-phone use matters; verify on device first.
 
 ## Choosing
 
 - Need Watch to work away from the phone, and want low risk: **B**.
-- Single user, phone-only, minimal exposure: **C**.
+- Single user, minimal exposure, verifying on your own devices now: **C** (above).
 - Otherwise avoid **A**.
 
 ## Dev only

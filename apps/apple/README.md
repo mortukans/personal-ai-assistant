@@ -49,7 +49,8 @@ apps/apple/
 │     ├─ Fixtures/ (coding-result / event-stream / task-create .json — copied from contracts/fixtures)
 │     ├─ Support/StubTransport.swift
 │     ├─ ModelCodableTests.swift  ├─ APIClientTests.swift  ├─ TaskStoreStateTests.swift
-│     ├─ VoiceFallbackTests.swift ├─ SubmissionPolicyTests.swift └─ WatchSnapshotTests.swift
+│     ├─ VoiceFallbackTests.swift ├─ SubmissionPolicyTests.swift ├─ WatchSnapshotTests.swift
+│     ├─ PairingAndBackendURLTests.swift └─ TransportErrorMappingTests.swift
 │
 ├─ iOS/                           ← iOS App target source (SwiftUI)
 │  ├─ App/ (AssistantApp @main, AppModel, RootView, PushDelegate)
@@ -59,9 +60,9 @@ apps/apple/
 │  ├─ Tasks/ (TasksView, TaskDetailView, StatusTimelineView)
 │  ├─ Diff/DiffReviewView.swift
 │  ├─ Projects/ProjectsView.swift
-│  ├─ Connections/ConnectionsView.swift
-│  ├─ Settings/SettingsView.swift   (+ DiagnosticsView)
-│  ├─ Onboarding/OnboardingView.swift (pairing: code + expiry; device-key seam)
+│  ├─ Connections/ (ConnectionsView, PairingCodeViews [Pair another device / Pair a PC])
+│  ├─ Settings/SettingsView.swift   (+ DiagnosticsView; backend URL applies live)
+│  ├─ Onboarding/OnboardingView.swift (backend URL → pairing code; device-key seam)
 │  ├─ Voice/ (AudioRecorder [AVFoundation], RecordingIndicator)
 │  ├─ Components/ (Badges, ApprovalCard)
 │  ├─ Support/Formatting.swift
@@ -119,9 +120,33 @@ apps/apple/
    - Keychain service strings in `AppModel`/`WatchModel`: `com.example.assistant.*` → your ids.
    - App Group + background upload identifier `com.example.assistant.watch.upload`.
 10. **Backend URL.** Default is `http://localhost:8077` (dev). Override per build via the
-    `ASSISTANT_BACKEND_URL` Info.plist value, or at runtime in **Settings** (persisted; takes effect
-    next launch). For a real device pointing at your Mac, use the Mac's LAN IP and keep HTTPS for
-    anything but localhost (remove the ATS exception).
+    `ASSISTANT_BACKEND_URL` Info.plist value, or at runtime on the **Onboarding** screen (before
+    pairing) / in **Settings** (after). The URL is validated (http/https + host), persisted, and
+    the session is rebuilt immediately — no relaunch. Use HTTPS for anything but localhost; the
+    supported remote path is Tailscale (`tailscale serve` / `tailscale cert`). No ATS exceptions
+    beyond local networking ship in the apps.
+
+### First run (fresh TestFlight install, nothing paired yet)
+
+1. **Set the URL.** Open the iPhone app → Onboarding → enter the backend URL (e.g.
+   `https://my-pc.tailnet.ts.net`) → **Continue**. If the host can't be reached you'll see
+   "Can't reach host:port" (not "offline") — fix the URL or start the backend, then continue.
+2. **Pair the first device with a CLI code.** On the backend host run
+   `python -m app.cli pair-code`; it prints a lowercase `xxxx-xxxx-xxxx` code. Type it (case
+   doesn't matter) → **Pair this iPhone**. A wrong/used/expired code is shown as an error with
+   that explanation — the app never silently moves on.
+3. **Pair the Apple Watch.** iPhone → **Connections → Pair another device** shows a fresh code
+   with an expiry countdown and a **Copy** button. On the watch, the pairing screen has its own
+   backend URL field (pre-filled from the phone's snapshot only if the watch had no URL yet; the
+   watch stays independent) — enter the URL and the code → **Pair**.
+4. **Pair a PC.** iPhone → **Connections → Pair a PC** shows the exact command,
+   `python -m worker.pair <challenge>`, with **Copy command**. Run it in `services/pc-worker`,
+   then start the worker; it appears under **Workers** once it heartbeats.
+
+While visible, the Tasks list refreshes every ~10 s (and on foreground), the task detail follows a
+long-lived SSE stream and reconnects from its event cursor until the task is terminal, Home shows
+pending approvals from `GET /v1/approvals?status=pending` without opening a task, and the watch
+polls every ~10 s while active.
 
 ### Build & test
 - Open the project in Xcode on a Mac; select the iOS or Watch scheme and Run.
@@ -176,7 +201,9 @@ apps/apple/
 | View-model state transitions | `TaskStoreStateTests` | drafted→submitted→executing→succeeded/failed; **no false success**; lossless event merge; **WATCH-02** offline keeps draft |
 | Voice fallback | `VoiceFallbackTests` | **VOICE-01** (granted/undetermined/denied/disabled/no-hardware) |
 | Submission honesty | `SubmissionPolicyTests` | **WATCH-02** at policy level |
-| Opportunistic snapshot | `WatchSnapshotTests` | WC application-context round trip, staleness, worker online window |
+| Opportunistic snapshot | `WatchSnapshotTests` | WC application-context round trip (incl. optional `backendURL`), staleness, worker online window |
+| Backend URL + pairing input | `PairingAndBackendURLTests` | scheme/host validation, normalization, override persistence; pairing codes lowercased + trimmed |
+| Reachability copy | `TransportErrorMappingTests` | `.offline` only for no-network; unreachable host → "Can't reach host:port" |
 
 **Hardware- / device-only (cannot be unit-tested here):**
 

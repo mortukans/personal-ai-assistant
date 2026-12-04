@@ -39,9 +39,11 @@ These were real defects surfaced by running the pieces together (not caught by p
 - **OAuth integrations** (`/v1/integrations/*`) — phase-3 stubs: placeholder authorize URL/state; need real client registration, callback handling, and encrypted token storage.
 - **Realtime voice** — not implemented; push-to-talk STT→LLM→TTS is the MVP path. Realtime is a documented phase-2 upgrade (see `contracts/RESEARCH_FACTS.md`).
 
-## Full review (2026-12-04)
+## Full review (2026-12-04) and fix progress
 
-A four-way independent review found ~45 issues, a dozen of which block any real on-device use (first-device pairing, watch backend URL, no task composer, `assistant.query` dead end, false-success window, unscheduled lease recovery, an unsafe real-Claude adapter). **The complete findings and the six-phase fix plan are in [REVIEW_AND_FIX_PLAN.md](REVIEW_AND_FIX_PLAN.md)** — treat that as the authoritative status until it is worked through.
+A four-way independent review found ~45 issues, a dozen of which block any real on-device use. **The complete findings and the six-phase fix plan are in [REVIEW_AND_FIX_PLAN.md](REVIEW_AND_FIX_PLAN.md)** — treat that as the authoritative status until it is worked through.
+
+**Phases 1 + 2 implemented** (branch `review/mvp-fix-plan`): backend URL entry before pairing on both devices, operator CLI for the first pairing code (`python -m app.cli pair-code`), "Pair another device" / "Pair a PC" screens, `python -m worker.pair`, dev routes off by default, lowercase codes; finalization only via the result, scheduler (stale-lease recovery, queued TTL, runtime backstop), SSE tail, `GET /v1/approvals`, atomic claim + ownership checks, atomic event sequence, long-poll `next-task`, `Idempotency-Key`, per-attempt branches, worker stop states / kill switch / heartbeat-failure cancel, process-tree kill. Verified on this machine: backend **56** tests, worker **62** tests, e2e **20/20** including a live crash-recovery drill (`scripts/e2e_demo.py`). The Apple changes add 15 host tests and are compiled by the TestFlight workflow (not on this machine). First-run procedure: [FIRST_RUN.md](FIRST_RUN.md).
 
 ## Known contract gaps (flagged by the infra pass; not yet added)
 - No `DELETE /v1/workers/{id}` (worker revoke) endpoint — runbook has a manual workaround.

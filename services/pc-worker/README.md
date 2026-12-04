@@ -19,8 +19,18 @@ CodingResult schema). When this README and the contract disagree, the contract w
   allowlist resolved to a fixed `argv`; git runs through a subcommand allowlist.
 - **`project_id → absolute path` lives only here**, in worker config. Mobile/backend
   never supply a path. Traversal, symlink escape, and out-of-root paths are rejected.
-- **Isolated branch per task:** `ai/task-<id>`. The main branch/working tree is never
-  touched, so an interrupted job leaves no half-applied effect.
+- **Isolated branch per attempt:** `ai/task-<id>-a<attempt>`. The main branch/working
+  tree is never touched, so an interrupted job leaves no half-applied effect. A retried
+  task gets a fresh branch; a `failed`/`canceled` attempt deletes its branch, while a
+  `completed` attempt keeps it (see "Branches" below).
+- **Every job ends in `POST …/result`.** Workspace/git preparation failures are
+  submitted as `failed` with the error; they never escape silently.
+- **Stop signals.** While a job runs the worker polls task state and stops on
+  `canceled`, `expired` **and `failed`** (e.g. a rejected approval), stops when the
+  local kill switch is engaged, and cancels the job after
+  `WORKER_HEARTBEAT_FAILURES_TO_CANCEL` consecutive heartbeat failures (the lease is
+  presumed lost and the backend re-queues the task). The runtime cap
+  (`max_runtime_seconds` from the claim) kills the child process tree; nothing leaks.
 - **`git push`/commit are withheld** unless the capability is granted *and* a fresh
   approval is signalled by the backend. This worker never auto-commits or auto-pushes.
 - **Secrets & production config are excluded** from model-readable context; the API key
@@ -42,6 +52,7 @@ services/pc-worker/
     models.py               # enums + wire models (ClaimedTask, CodingResult, Event) + runtime (CodingJob, ProjectPolicy)
     client.py               # typed httpx backend client; retries/backoff; idempotent result submit
     main.py                 # run loop (register/heartbeat/long-poll/claim/execute/submit) + JobExecutor
+    pair.py                 # `python -m worker.pair <challenge>` pairing CLI
     adapters/
       base.py               # CodingAgent Protocol (BUILD_SPEC §6)
       mock.py               # DEFAULT deterministic adapter: success | failure | timeout
@@ -65,8 +76,25 @@ Python 3.12+. From `services/pc-worker/`:
 ```powershell
 python -m venv .venv; .\.venv\Scripts\Activate.ps1
 pip install -e ".[dev]"          # add the real adapter with: pip install -e ".[dev,claude]"
-copy .env.example .env           # then edit BACKEND_URL / WORKER_TOKEN / WORKER_ID / WORKSPACE_ROOTS
+copy .env.example .env           # then edit BACKEND_URL / WORKSPACE_ROOTS / WORKER_PROJECTS
 ```
+
+## Pair
+
+The worker needs a `WORKER_ID` + `WORKER_TOKEN` issued by the backend. Get a pairing
+challenge from the phone ("Pair a PC") or, on the backend host,
+`python -m app.cli pair-code --worker`, then:
+
+```powershell
+python -m worker.pair <challenge> --write-env .env
+# python -m worker.pair <challenge> [--backend URL] [--name NAME] [--write-env PATH] [--capabilities a,b]
+```
+
+The challenge is case-insensitive (stripped + lowercased before it is sent). The CLI
+calls `POST /v1/workers/pair/finish`, prints `WORKER_ID=…`, and — only with
+`--write-env` — appends/updates `WORKER_ID` and `WORKER_TOKEN` in that `.env` file.
+**The token is never printed or logged.** `--backend` defaults to `BACKEND_URL` from the
+environment / `.env`; `--name` defaults to the hostname.
 
 ## Run
 
@@ -74,10 +102,23 @@ copy .env.example .env           # then edit BACKEND_URL / WORKER_TOKEN / WORKER
 python -m worker.main            # or: pc-worker
 ```
 
-The worker registers via heartbeat, long-polls `GET /v1/workers/next-task`, and on a
-claim runs the job, streaming events to `POST /v1/tasks/{id}/events` and submitting to
-`POST /v1/tasks/{id}/result`. With `CLAUDE_ADAPTER=mock` (the default) the whole loop
-runs **offline with no API key**.
+The worker registers via heartbeat, long-polls `GET /v1/workers/next-task?wait=<s>`
+(`WORKER_POLL_TIMEOUT_SECONDS`, server max 25; after a 204 it pauses
+`WORKER_IDLE_PAUSE_SECONDS`, default 1 s), and on a claim runs the job, streaming
+events to `POST /v1/tasks/{id}/events` and submitting to `POST /v1/tasks/{id}/result`.
+`max_runtime_seconds` and `requires_review` come from the claim; the worker enforces the
+cap and reports `review_required` from the flag. With `CLAUDE_ADAPTER=mock` (the
+default) the whole loop runs **offline with no API key**.
+
+### Branches
+
+Each attempt runs on `ai/task-<id>-a<attempt>` in a throwaway worktree. On
+`failed`/`canceled` the worktree **and the branch** are removed so a retry starts clean.
+On `completed` the branch is kept (the diff is captured from the worktree index, not
+committed, so the branch points at the base commit) — this is deliberately conservative
+until Phase 3 adds artifact upload and a worker-identity commit; until then a kept
+branch is the only trace a completed attempt leaves locally. Delete them with
+`git branch -D ai/task-…` when you no longer want them.
 
 ## Test + lint
 
@@ -97,15 +138,22 @@ pytest                            # offline; uses a stub backend (no real server
 | CODE-05 | Read-only analysis makes no file modifications | `tests/test_readonly_analysis.py` |
 | JOB-02  | Interrupted job leaves no half-applied destructive effect | `tests/test_interrupt_safety.py` |
 | (e2e)   | Mock adapter success / failure / timeout + full run loop | `tests/test_mock_e2e.py` |
+| (stop)  | `failed`/`expired` stop states, kill switch mid-run, heartbeat-loss cancel, `requires_review` | `tests/test_stop_states.py` |
+| (retry) | Branch per attempt, branch cleanup, prepare failure -> submitted `failed` | `tests/test_branch_per_attempt.py` |
+| (cap)   | Runtime cap / `CancelledError` kills the child tree; no tests run after cancel | `tests/test_runner_cancel.py` |
+| (pair)  | `worker.pair` CLI against the stub backend; token never printed | `tests/test_pair.py` |
 
-Plus allowlist, client retry/idempotency, config, kill-switch, and adapter-factory units.
+Plus allowlist, client retry/idempotency/long-poll, config, kill-switch, and adapter-factory units.
 
 ## Adapters
 
 `CLAUDE_ADAPTER` selects the Tier-2 adapter:
 
-- **`mock`** (default) — deterministic, offline. Mode chosen by an instruction keyword
-  (whole-word `timeout`/`hang`, `fail`/`failure`, else success) or a job field.
+- **`mock`** (default) — deterministic, offline. With `WORKER_MOCK_MODE=auto` (default)
+  the mode is chosen by an instruction keyword (whole-word `timeout`/`hang`,
+  `fail`/`failure`, else success — `scripts/e2e_demo.py` relies on this). Set
+  `WORKER_MOCK_MODE=success|failure|timeout` to force one mode and ignore the
+  instruction. After `cancel()` the mock never starts the test command.
 - **`claude_agent_sdk`** — the real `claude-agent-sdk` package (Claude Code as a
   library, built-in Read/Write/Edit/Bash tools). Imported lazily; needs the `claude`
   extra and an API key in the OS store / `ANTHROPIC_API_KEY`. Default model

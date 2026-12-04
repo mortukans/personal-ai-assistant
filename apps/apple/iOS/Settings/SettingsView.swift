@@ -5,22 +5,34 @@ import AssistantKit
 /// feature flags. Backend URL is configurable here (no hardcoded host).
 struct SettingsView: View {
     @EnvironmentObject private var model: AppModel
-    @AppStorage(AppConfig.Keys.backendBaseURLOverride) private var backendURL: String = ""
     @AppStorage("ttsMuted") private var muted = false
     @AppStorage("memoryRetentionDays") private var retentionDays: Int = 30
+    @State private var urlText = ""
+    @State private var urlError: String?
+    @State private var applyingURL = false
     @State private var confirmSignOut = false
     @State private var confirmDelete = false
+
+    private var urlUnchanged: Bool {
+        urlText.trimmingCharacters(in: .whitespacesAndNewlines) == model.config.baseURL.absoluteString
+    }
 
     var body: some View {
         NavigationStack {
             Form {
                 Section("Backend") {
-                    TextField("https://your-backend", text: $backendURL)
+                    TextField("https://your-backend", text: $urlText)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .keyboardType(.URL)
+                    if let urlError {
+                        Text(urlError).font(.caption).foregroundStyle(.red)
+                    }
+                    Button(applyingURL ? "Applying…" : "Apply") { Task { await applyURL() } }
+                        .disabled(applyingURL || urlUnchanged)
                     Text("Current: \(model.config.baseURL.absoluteString)").font(.caption).foregroundStyle(.secondary)
-                    Text("Changing this takes effect on next launch.").font(.caption2).foregroundStyle(.tertiary)
+                    Text("Applies immediately — no relaunch. Use https:// (e.g. Tailscale) for anything but localhost. Your session stays; if the new host rejects it, you'll be asked to pair again.")
+                        .font(.caption2).foregroundStyle(.tertiary)
                 }
 
                 Section("Privacy & memory") {
@@ -58,6 +70,7 @@ struct SettingsView: View {
                 }
             }
             .navigationTitle("Settings")
+            .onAppear { if urlText.isEmpty { urlText = model.config.baseURL.absoluteString } }
             .confirmationDialog("Sign out of this device?", isPresented: $confirmSignOut, titleVisibility: .visible) {
                 Button("Sign out", role: .destructive) { Task { await model.signOut() } }
                 Button("Cancel", role: .cancel) {}
@@ -67,6 +80,21 @@ struct SettingsView: View {
                 Button("Delete everything", role: .destructive) { }
                 Button("Cancel", role: .cancel) {}
             }
+        }
+    }
+
+    /// Validate, persist and rebuild the session (same path as Onboarding) — no relaunch needed.
+    private func applyURL() async {
+        urlError = nil
+        let url: URL
+        do { url = try AppConfig.validatedBackendURL(urlText) }
+        catch let e as BackendURLValidationError { urlError = e.userMessage; return }
+        catch let err { urlError = err.localizedDescription; return }
+        applyingURL = true; defer { applyingURL = false }
+        await model.setBackendURL(url)
+        urlText = model.config.baseURL.absoluteString
+        if model.health == nil {
+            urlError = "Saved, but the backend didn't answer a health check at this URL yet."
         }
     }
 }

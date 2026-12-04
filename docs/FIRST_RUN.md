@@ -1,0 +1,60 @@
+# First run — from a fresh backend to a paired iPhone, Watch and PC
+
+This is the supported path after Phase 1 of the fix plan. It assumes the backend runs on your
+always-on PC and the devices reach it over **Tailscale with HTTPS** (no ATS exceptions are shipped
+in the apps, so plain `http://` to a tailnet hostname will be refused by iOS/watchOS).
+
+## 0. Expose the backend over HTTPS (once)
+
+On the PC (Tailscale installed and logged in, MagicDNS + HTTPS certificates enabled in the admin
+console):
+
+```powershell
+tailscale serve --bg 8077
+```
+
+That terminates TLS with a publicly trusted certificate for `https://<pc-name>.<tailnet>.ts.net`
+and forwards to the backend on `localhost:8077`. (Alternative: `tailscale cert` and run uvicorn
+with `--ssl-certfile/--ssl-keyfile`.) Verify from any tailnet device: `https://<pc-name>.<tailnet>.ts.net/health`.
+
+Keep `ENABLE_DEV_ROUTES=false` (the default). The dev bootstrap route must never be exposed on a
+network.
+
+## 1. Mint the first pairing code (backend host)
+
+```powershell
+cd services/backend
+python -m app.cli pair-code
+```
+
+Prints a lowercase `xxxx-xxxx-xxxx` code valid for a few minutes. It creates (or reuses) the single
+owner user. Codes are case-insensitive.
+
+## 2. Pair the iPhone
+
+Install from TestFlight → on the first screen enter the backend URL
+(`https://<pc-name>.<tailnet>.ts.net`) → tap **Start pairing** → type the code from step 1.
+
+## 3. Pair the Watch (from the phone)
+
+iPhone → **Connections → Pair another device** → it shows a code. On the Watch, enter the same
+backend URL, then the code. The watch gets its **own** session (it works without the phone).
+
+## 4. Pair the PC worker (from the phone)
+
+iPhone → **Connections → Pair a PC** → it shows a challenge. On the PC:
+
+```powershell
+cd services/pc-worker
+python -m worker.pair <challenge> --backend https://<pc-name>.<tailnet>.ts.net --write-env .env
+python -m worker.main
+```
+
+`--write-env` stores `WORKER_ID`/`WORKER_TOKEN` in `.env`; the token is never printed. Set
+`WORKSPACE_ROOTS` and `WORKER_PROJECTS` in `.env` for the repos the worker may touch.
+
+## If a code was lost or expired
+
+Run `python -m app.cli pair-code` again (or `--worker` for a PC challenge). Devices can be listed
+and revoked with `python -m app.cli list-devices` / `revoke-device <id>`, or from the phone's
+Connections screen.

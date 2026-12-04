@@ -32,19 +32,63 @@ uvicorn app.main:app --reload --port 8077
 - Health:   http://localhost:8077/health
 - API docs: http://localhost:8077/docs
 
-### Seed dev credentials (no pairing hardware)
+### First run: pair the first device and the PC (operator CLI)
 
-`POST /v1/auth/dev/bootstrap` (dev-only, gated by `ENABLE_DEV_ROUTES=true`)
-creates a user + paired iPhone device + session + paired worker and returns the
-plaintext access/refresh/worker tokens:
+No route mints a session without pairing. The operator CLI on the backend host
+creates (or reuses) the single owner user and prints short-lived pairing codes:
 
 ```powershell
+python -m app.cli pair-code            # device pairing code -> type it into the iPhone/Watch app
+python -m app.cli pair-code --worker   # worker pairing challenge -> python -m worker.pair <challenge>
+python -m app.cli list-devices
+python -m app.cli revoke-device <device_id>
+```
+
+Codes are `xxxx-xxxx-xxxx` lowercase hex (worker challenges are 32 hex chars);
+`pair/finish` and `workers/pair/finish` accept them case-insensitively and strip
+whitespace. Once one phone is paired it can mint codes for further devices
+(`POST /v1/auth/device/pair/start`) and a PC challenge (`POST /v1/workers/pair/start`).
+
+The CLI uses the same `DB_PATH` as the server (from `.env`), so run it from
+`services/backend` with the same environment.
+
+### Dev credentials without pairing (opt-in)
+
+`POST /v1/auth/dev/bootstrap` exists only when `ENABLE_DEV_ROUTES=true` (default
+**false**: anyone who can reach the port could otherwise mint a worker token).
+It is idempotent on `subject="dev"` — one user, one `dev-iphone` device, one
+`dev-worker` — and every call mints fresh tokens (the previous device session is
+revoked and the worker token rotated):
+
+```powershell
+$env:ENABLE_DEV_ROUTES = "true"; uvicorn app.main:app --port 8077
 curl -X POST http://localhost:8077/v1/auth/dev/bootstrap
 ```
 
 Use `access_token` as `Authorization: Bearer <token>` for device/user endpoints,
-and `worker_token` for worker endpoints. The real pairing endpoints
-(`/v1/auth/device/pair/*`, `/v1/workers/pair/*`) are implemented per the spec.
+and `worker_token` for worker endpoints.
+
+### Runtime behaviour worth knowing
+
+- **Only `POST /v1/tasks/{id}/result` finalizes a task.** Worker events of type
+  `task.completed` / `task.failed` / `task.canceled` are stored but never change
+  state (no false success). An illegal transition is a `409`.
+- **Scheduler** (lifespan task, every `LEASE_SECONDS/2`): stale-lease recovery
+  (liveness first, destructive guard, then re-queue from `claimed`/`running`/
+  `awaiting_approval`), expiry of tasks queued longer than `QUEUED_TTL_SECONDS`,
+  and a backstop that marks claimed/running tasks `expired` once they exceed
+  `max_runtime_seconds + RUNTIME_GRACE_SECONDS` (event type `task.expired`).
+- **SSE** `GET /v1/tasks/{id}/events` with `Accept: text/event-stream` stays open
+  and tails new events (`id:` = sequence, `: keepalive` every ~15 s) until the task
+  is terminal. Plain JSON is returned otherwise.
+- **Long-poll** `GET /v1/workers/next-task?worker_id=…&wait=<s>` (default 20,
+  max 25) re-checks about once per second and returns `204` when nothing was
+  queued. Claims are atomic; a task bound to a project is claimable only by that
+  project's worker.
+- `GET /v1/approvals?status=pending|decided|all` lists the caller's approvals
+  across tasks (default pending = undecided and unexpired).
+- `POST /v1/tasks/{id}/result` honours `Idempotency-Key`: a repeat returns the
+  same detail and stores nothing new.
 
 ## Test
 
@@ -59,7 +103,8 @@ All tests pass offline with no network and no API keys.
 
 ```
 app/
-  main.py          FastAPI app + lifespan (creates SQLite schema), /health
+  main.py          FastAPI app + lifespan (creates SQLite schema, starts the scheduler), /health
+  cli.py           Operator CLI: pair-code [--worker], list-devices, revoke-device
   config.py        Settings + SecretStore seam (BACKEND_PORT=8077, DB under var/)
   db.py            Engine (WAL pragma), session dep, SQLModel models (every table)
   ids.py           uuid4 / ISO-8601-Z / token hashing helpers
@@ -69,7 +114,8 @@ app/
   schemas.py       Pydantic v2 request/response models (match openapi.yaml)
   routers/         One module per tag; every path in openapi.yaml (+ /v1/auth/dev/*)
   tasks/           state_machine.py (exact states) + service.py (idempotency, events,
-                   leases, stale-lease recovery with destructive guard)
+                   atomic claim/sequence, leases, recovery with destructive guard)
+                   + scheduler.py (periodic tick: recovery, queued TTL, runtime backstop)
   policy/          capability->risk map, grants, scoped approvals (APR-01/APR-02)
   providers/       ChatModel / SpeechToText / TextToSpeech adapters (mock default)
   audit/           append-only audit_events writer (redacted)

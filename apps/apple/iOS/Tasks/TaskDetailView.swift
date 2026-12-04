@@ -94,6 +94,7 @@ struct TaskDetailView: View {
     private func decide(_ approval: Approval, _ decision: ApprovalDecision) async {
         _ = try? await model.session.api.decideApproval(approval.id, decision: decision, nonce: approval.nonce)
         await model.taskStore.loadDetail(taskId)   // always re-fetch; never assume success
+        await model.refreshApprovals()             // keep Home's pending list truthful too
     }
 
     private func retry(_ task: AssistantTask) async {

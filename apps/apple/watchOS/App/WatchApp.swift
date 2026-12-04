@@ -11,6 +11,7 @@ import AssistantKit
 struct WatchApp: App {
     @WKApplicationDelegateAdaptor(WatchDelegate.self) private var delegate
     @StateObject private var model = WatchModel()
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some Scene {
         WindowGroup {
@@ -18,6 +19,10 @@ struct WatchApp: App {
                 .environmentObject(model)
                 .task { await model.bootstrap() }
                 .onAppear { delegate.model = model }
+                // Poll every ~10 s only while the app is active; the loop is cancelled otherwise.
+                .onChange(of: scenePhase, initial: true) { _, phase in
+                    model.setActive(phase == .active)
+                }
         }
         // watchOS background refetch on a silent push / scheduled refresh. We always re-fetch
         // authoritative state from the backend; the WCSession snapshot is never the source of truth.

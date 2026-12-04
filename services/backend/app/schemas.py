@@ -189,6 +189,9 @@ class ClaimedTask(TaskOut):
     attempt: int
     granted_capabilities: list[str] = Field(default_factory=list)
     path_key: str | None = None
+    # The user's runtime cap; the worker must enforce it (the server backstops).
+    max_runtime_seconds: int = 1800
+    requires_review: bool = True
 
 
 class EventOut(BaseModel):

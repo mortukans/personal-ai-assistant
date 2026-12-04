@@ -54,6 +54,8 @@ struct HomeView: View {
             .navigationTitle("Home")
             .navigationDestination(for: String.self) { id in TaskDetailView(taskId: id) }
             .refreshable { await model.refreshAll() }
+            // Approvals are time-boxed: re-fetch the pending list whenever Home comes on screen.
+            .task { if model.authState == .paired { await model.refreshApprovals() } }
         }
     }
 
@@ -76,11 +78,12 @@ struct HomeView: View {
     private func decide(_ approval: Approval, _ decision: ApprovalDecision) async {
         do {
             _ = try await model.session.api.decideApproval(approval.id, decision: decision, nonce: approval.nonce)
-            await model.taskStore.loadDetail(approval.taskId)  // re-fetch authoritative state
         } catch {
             // A 409 (stale/expired/replayed) refreshes the card; never assume success.
-            await model.taskStore.loadDetail(approval.taskId)
         }
+        // Always re-fetch authoritative state: the task detail AND the pending list.
+        await model.taskStore.loadDetail(approval.taskId)
+        await model.refreshApprovals()
     }
 }
 

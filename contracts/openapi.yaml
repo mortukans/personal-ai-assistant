@@ -156,7 +156,10 @@ paths:
     get:
       tags: [workers]
       summary: Long-poll claim of the next queued task for this worker (creates a lease)
-      parameters: [{ name: worker_id, in: query, required: true, schema: { type: string } }]
+      description: Holds the request open up to `wait` seconds, re-checking about once per second, then returns 204.
+      parameters:
+        - { name: worker_id, in: query, required: true, schema: { type: string } }
+        - { name: wait, in: query, required: false, schema: { type: integer, default: 20, minimum: 0, maximum: 25 } }
       responses:
         "200": { description: Claimed task, content: { application/json: { schema: { $ref: "#/components/schemas/ClaimedTask" } } } }
         "204": { description: No task available }
@@ -171,6 +174,9 @@ paths:
     post:
       tags: [tasks]
       summary: Create a task (idempotent via client_request_id)
+      description: >
+        project_id and worker_id, when given, must belong to the caller (403 otherwise). The same
+        client_request_id returns the existing task (200); a different payload under a reused id is 409.
       requestBody:
         required: true
         content: { application/json: { schema: { $ref: "#/components/schemas/TaskCreate" } } }
@@ -191,6 +197,11 @@ paths:
     get:
       tags: [tasks]
       summary: Events after a cursor (JSON array, or SSE with Accept text/event-stream)
+      description: >
+        JSON: returns the events with sequence > after. SSE: sends those events, then STAYS OPEN and
+        tails new events as they are appended (each frame has id: <sequence>), sending a comment
+        heartbeat every ~15s, and closes only once the task reaches a terminal state or the client
+        disconnects. Clients should still poll GET /v1/tasks/{id} as a fallback.
       parameters:
         - { name: id, in: path, required: true, schema: { type: string } }
         - { name: after, in: query, required: false, schema: { type: integer, default: 0 } }
@@ -215,6 +226,14 @@ paths:
       parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
       responses: { "202": { description: Cancellation requested } }
 
+  /v1/approvals:
+    get:
+      tags: [approvals]
+      summary: List this user's approvals across tasks (default = pending and unexpired)
+      parameters:
+        - { name: status, in: query, required: false, schema: { type: string, enum: [pending, decided, all], default: pending } }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { type: array, items: { $ref: "#/components/schemas/Approval" } } } } }
   /v1/approvals/{id}/decision:
     post:
       tags: [approvals]
@@ -394,6 +413,8 @@ components:
             attempt: { type: integer }
             granted_capabilities: { type: array, items: { $ref: "#/components/schemas/Capability" } }
             path_key: { type: string, nullable: true }
+            max_runtime_seconds: { type: integer, description: "The user's runtime cap for this task; the worker must enforce it." }
+            requires_review: { type: boolean }
     Event:
       type: object
       required: [event_id, task_id, sequence, type, occurred_at]

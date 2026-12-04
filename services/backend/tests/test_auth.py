@@ -34,7 +34,7 @@ def test_auth_01_unauth_task_rejected_no_queue_entry(env: Env):
 
 def test_auth_02_cross_user_read_forbidden_no_leak(env: Env):
     user_a = env.bootstrap()
-    user_b = env.bootstrap()
+    user_b = env.make_user("b")  # bootstrap is idempotent: a second user is inserted directly
 
     created = env.client.post(
         "/v1/tasks", json=_task_body() | {"instruction": "secret-b-instruction"},

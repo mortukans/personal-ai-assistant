@@ -38,7 +38,7 @@ States: `created`, `validated`, `queued`, `claimed`, `running`, `awaiting_approv
 Mapping capability → risk: `read_repo`→read_only; `edit_branch`/`format_code`→workspace_edit; `run_tests`/`run_build`→local_test; `network_access`→network_access; `git_commit`→git_write; `git_push`→git_write (requires fresh approval); anything deleting outside worktree→destructive.
 
 ### Event types (dot-namespaced)
-`task.created`, `task.validated`, `task.queued`, `task.claimed`, `task.started`, `task.progress`, `task.analyzing`, `task.modifying`, `task.test_run.completed`, `task.awaiting_approval`, `task.approval.decided`, `task.diff.ready`, `task.completed`, `task.failed`, `task.canceled`.
+`task.created`, `task.validated`, `task.queued`, `task.claimed`, `task.started`, `task.progress`, `task.analyzing`, `task.modifying`, `task.test_run.completed`, `task.awaiting_approval`, `task.approval.decided`, `task.diff.ready`, `task.completed`, `task.failed`, `task.canceled`, `task.expired` (scheduler-emitted; payload `reason: queued_ttl | max_runtime`).
 
 ### Approval decisions
 `approved`, `rejected`. Approvals carry a stable `id`, `action_hash`, `risk_level`, `expires_at`, `nonce`, and safe default = **deny on expiry**.
@@ -122,6 +122,29 @@ Canonical tables in `docs/DATA_MODEL.sql`. Backend uses **SQLite (WAL) via SQLMo
 - **Apple**: Swift 6 / SwiftUI, one Xcode project, iOS target + watchOS target + shared `AssistantKit` Swift package (Codable models matching `contracts/`, typed API client, Keychain). Deployment targets confirmed against the research facts sheet (watch SE 2nd-gen 2022).
 - IDs: UUIDv4 as lowercase strings. Timestamps: ISO-8601 UTC with `Z`.
 - Every component ships a README with run/test commands. Every feature ships tests that assert the §7 invariants where relevant.
+
+## 10. Phase 1+2 decisions (2026-12-04) — these override anything above that conflicts
+
+**First run and pairing**
+- The first session is minted by an operator CLI on the backend host: `python -m app.cli pair-code` creates (or reuses) the single owner user and prints a lowercase device pairing code; `--worker` prints a worker pairing challenge. No unauthenticated token-minting route is on by default: `ENABLE_DEV_ROUTES` defaults to **false**, and when enabled the dev bootstrap is idempotent on `subject="dev"` (one user, one worker, one device; fresh tokens each call).
+- Pairing codes are case-insensitive: generated lowercase, and `pair/finish` strips + lowercases. Codes are `xxxx-xxxx-xxxx` hex.
+- A paired phone can mint codes for further devices (`POST /v1/auth/device/pair/start`, owner-authenticated) and a PC challenge (`POST /v1/workers/pair/start`). The worker completes pairing with `python -m worker.pair <challenge>`.
+- Clients must let the user set the backend base URL **before** pairing, validate it (scheme + host), and rebuild their session when it changes. The supported remote path is HTTPS via Tailscale (`tailscale serve` / `tailscale cert`); no ATS exceptions ship in the apps.
+
+**Truthful state**
+- Only `POST /v1/tasks/{id}/result` finalizes a task. Worker events of type `task.completed` / `task.failed` / `task.canceled` are stored but never change `state`.
+- Allowed transitions add `running → queued` and `awaiting_approval → queued` (recovery) and `claimed → awaiting_approval`. An illegal transition is a `409`, never a 500.
+- The server runs a scheduler (lifespan task, every `lease_seconds/2`): stale-lease recovery (liveness first, destructive guard, then re-queue), expiry of `queued` tasks older than `QUEUED_TTL_SECONDS`, and a server-side backstop that marks tasks `expired` once they exceed `max_runtime_seconds` plus a grace period.
+- A claim is atomic (`UPDATE … WHERE state='queued'`, one winner). A task bound to a project is claimable only by that project's worker. `project_id`/`worker_id` on create must belong to the caller.
+- Event sequence numbers are allocated atomically; a collision never rolls back the state change recorded in the same request.
+- `ClaimedTask` carries `max_runtime_seconds` and `requires_review`; the worker enforces the cap and reports `review_required` from it.
+- `GET /v1/workers/next-task?wait=<s>` is a real long-poll (default 20 s, max 25 s). Idle workers do not spin.
+- `POST /v1/tasks/{id}/result` honours `Idempotency-Key`: a repeat returns the same detail and stores nothing new.
+- The worker treats `canceled`, `expired` **and `failed`** as stop states, honours its kill switch mid-run, and cancels the job after 3 consecutive heartbeat failures. Workspace preparation failures are submitted as `failed`; branches are per attempt (`ai/task-<id>-a<attempt>`).
+
+**Live updates**
+- SSE on `GET /v1/tasks/{id}/events` stays open and tails new events (`id:` = sequence, heartbeat comment every ~15 s) until a terminal state. Clients still poll task detail as a fallback and refresh lists while visible.
+- `GET /v1/approvals?status=pending` lists the caller's pending, unexpired approvals across tasks; clients use it rather than opening every task.
 
 ## 9. Test IDs the suite must cover (from blueprint §14)
 
