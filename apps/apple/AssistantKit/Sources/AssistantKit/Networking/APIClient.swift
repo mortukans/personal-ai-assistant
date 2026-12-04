@@ -69,8 +69,36 @@ public final class APIClient: Sendable {
     public func revokeDevice(_ id: String) async throws {
         try await requestVoid(.DELETE, "/v1/devices/\(id)")
     }
+
+    /// `PUT /v1/devices/{id}/push-token` — store this device's APNs token (own device only;
+    /// BUILD_SPEC §14 PUSH-01). 200/204; the body says which APNs environment the token belongs to.
+    public func registerPushToken(deviceId: String, token: String,
+                                  platform: PushPlatform, environment: PushEnvironment) async throws {
+        let body = PushTokenRegistration(token: token, platform: platform, environment: environment)
+        try await requestVoid(.PUT, "/v1/devices/\(deviceId)/push-token", body: body)
+    }
+
+    /// `DELETE /v1/devices/{id}/push-token` — clear the stored token (sign-out).
+    public func unregisterPushToken(deviceId: String) async throws {
+        try await requestVoid(.DELETE, "/v1/devices/\(deviceId)/push-token")
+    }
+
     public func workers() async throws -> [Worker] {
         try await request(.GET, "/v1/workers", decode: [Worker].self)
+    }
+    /// `POST /v1/workers/{id}/pause` — server kill switch: the worker keeps heartbeating but
+    /// `next-task` returns nothing until resumed (BUILD_SPEC §14). 204.
+    public func pauseWorker(_ id: String) async throws {
+        try await requestVoid(.POST, "/v1/workers/\(id)/pause")
+    }
+    /// `POST /v1/workers/{id}/resume` — clears the pause. 204.
+    public func resumeWorker(_ id: String) async throws {
+        try await requestVoid(.POST, "/v1/workers/\(id)/resume")
+    }
+    /// `DELETE /v1/workers/{id}` — revokes the worker token for good; in-flight tasks return to
+    /// `queued` via stale-lease recovery. 204; unknown or foreign → 404.
+    public func removeWorker(_ id: String) async throws {
+        try await requestVoid(.DELETE, "/v1/workers/\(id)")
     }
     /// `POST /v1/workers/pair/start` — owner-authenticated. Returns the challenge the PC completes
     /// with `python -m worker.pair <challenge>`.
@@ -175,6 +203,21 @@ public final class APIClient: Sendable {
                           body: MessageCreate(content: content), decode: Message.self)
     }
 
+    // MARK: - My data (BUILD_SPEC §14 export / delete-me)
+
+    /// `GET /v1/me/export` — the owner's data as one JSON document (never tokens, hashes or
+    /// provider keys). Returned as raw bytes so the app can write and share the file verbatim.
+    public func exportMyData() async throws -> Data {
+        try await perform(.GET, "/v1/me/export", authenticated: true,
+                          rawBody: nil, contentType: nil, accept: "application/json")
+    }
+
+    /// `DELETE /v1/me` — revokes every session and token and deletes the owner's rows and blobs.
+    /// 204. The caller must sign out locally afterwards (the tokens are dead server-side).
+    public func deleteMe() async throws {
+        try await requestVoid(.DELETE, "/v1/me")
+    }
+
     // MARK: - Audio
 
     /// Upload an audio clip for transcription (multipart). Returns text + locale + confidence.
@@ -254,6 +297,14 @@ public final class APIClient: Sendable {
     func requestVoid(_ method: HTTPMethod, _ path: String, authenticated: Bool = true) async throws {
         _ = try await perform(method, path, authenticated: authenticated,
                               rawBody: nil, contentType: nil, accept: "application/json")
+    }
+
+    /// JSON body, no decoded response (204 / empty 200).
+    func requestVoid<Body: Encodable>(_ method: HTTPMethod, _ path: String,
+                                      authenticated: Bool = true, body: Body) async throws {
+        _ = try await perform(method, path, authenticated: authenticated,
+                              rawBody: try Wire.encoder.encode(body),
+                              contentType: "application/json", accept: "application/json")
     }
 
     private func decodeResponse<Response: Decodable>(_ type: Response.Type, from data: Data) throws -> Response {

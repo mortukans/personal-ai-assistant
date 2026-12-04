@@ -160,7 +160,7 @@ async def test_failed_task_still_uploads_evidence(git_repo: RepoInfo) -> None:
     from tests.conftest import FAIL_CMD
 
     backend = FakeBackend()
-    task_id = backend.add_task(instruction="make this fail", granted_capabilities=CAPS)
+    task_id = backend.add_task(instruction="[mock:failure] make this fail", granted_capabilities=CAPS)
     executor = build_executor(git_repo, backend, commands={"unit-tests": FAIL_CMD})
 
     result = await executor.execute(ClaimedTask.model_validate(backend._claimed(task_id)))

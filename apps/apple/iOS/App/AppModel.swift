@@ -30,11 +30,30 @@ final class AppModel: ObservableObject {
     @Published var voiceEnabled: Bool = true
     @Published var pushEnabled: Bool = true
 
+    /// Honest APNs registration state (PUSH-01). The token is registered with the backend once the
+    /// device is paired and again right after pairing; failures are shown, never hidden.
+    @Published private(set) var pushStatus: PushRegistrationStatus = .waitingForToken
+    private var apnsTokenHex: String?
+
+    /// Which APNs environment this build's token belongs to. Xcode Debug builds carry the
+    /// `development` aps-environment (sandbox host); Release builds — TestFlight included — carry
+    /// `production`. TestFlight nuance: it is NOT the sandbox; a TestFlight build must be sent via
+    /// the production APNs host, which is exactly what `#if DEBUG → sandbox, else production` yields.
+    static let pushEnvironment: PushEnvironment = {
+        #if DEBUG
+        return .sandbox
+        #else
+        return .production
+        #endif
+    }()
+
     /// Rebuilt when the backend URL changes; views always read these through the model.
     @Published private(set) var session: AssistantSession
     @Published private(set) var taskStore: TaskStore
 
     private let tokenStore: KeychainTokenStore
+    /// The device identity keypair lives here (Keychain, this device only; BUILD_SPEC §14).
+    private let deviceKeyStore = KeychainDeviceKeyStore()
     private var taskStoreCancellable: AnyCancellable?
 
     /// The Assistant tab's view-model, bound to the real API. Lazily created so it uses the live
@@ -76,6 +95,7 @@ final class AppModel: ObservableObject {
         if await session.isPaired() {
             authState = .paired
             await refreshAll()
+            await registerPushTokenIfPossible()   // token may already have arrived (launch order varies)
         } else {
             authState = .unpaired
             health = await tryFetch { try await session.api.health() }
@@ -138,6 +158,12 @@ final class AppModel: ObservableObject {
         publishWatchSnapshot()
     }
 
+    /// Re-fetch only the workers (after pause / resume / remove on the Connections screen).
+    func refreshWorkers() async {
+        let api = session.api
+        if let w = await tryFetch({ try await api.workers() }) { workers = w }
+    }
+
     /// Re-fetch only the pending approvals (after a decision, or when Home appears).
     func refreshApprovals() async {
         let api = session.api
@@ -155,16 +181,84 @@ final class AppModel: ObservableObject {
         }
     }
 
+    // MARK: - Device identity (BUILD_SPEC §14)
+
+    /// Base64 of the 65-byte X9.63 P-256 public key this iPhone pairs with. The private key is
+    /// created on first use and never leaves the Keychain.
+    func devicePublicKeyBase64() throws -> String {
+        try DeviceKey.loadOrCreate(store: deviceKeyStore).publicKeyBase64
+    }
+
+    /// First 16 hex of SHA-256 over the public key — matches `Device.publicKeyFingerprint` from
+    /// the backend, so Settings can show both side by side. Nil only if the Keychain is unusable.
+    var deviceKeyFingerprint: String? {
+        (try? DeviceKey.loadOrCreate(store: deviceKeyStore))?.fingerprint
+    }
+
     /// Called after a successful pairing (OnboardingView). Persisting is handled by the session.
     func didPair() async {
         authState = .paired
         await refreshAll()
+        await registerPushTokenIfPossible()   // §14: register again right after pairing
     }
 
     func signOut() async {
+        await unregisterPushTokenBestEffort()
         try? await session.signOut()
+        clearLocalState()
+    }
+
+    /// `DELETE /v1/me` (BUILD_SPEC §14): the backend revokes every session and token and deletes
+    /// the owner's rows and blobs; on success the app signs out locally (tokens cleared).
+    /// Throws when the server refused, so the UI can say that nothing was deleted.
+    func deleteAllMyData() async throws {
+        try await session.api.deleteMe()
+        try? await session.signOut()   // the server already killed the tokens; drop our copy
+        clearLocalState()
+    }
+
+    private func clearLocalState() {
         me = nil; projects = []; workers = []; devices = []; pendingApprovals = []
+        if case .registered = pushStatus { pushStatus = .tokenHeld }
         authState = .unpaired
+    }
+
+    // MARK: - Push token (PUSH-01)
+
+    /// From `PushDelegate` when APNs hands us a token. Registered now if paired, else held.
+    func receivedPushToken(_ hex: String) async {
+        apnsTokenHex = hex
+        if authState == .paired {
+            await registerPushTokenIfPossible()
+        } else {
+            pushStatus = .tokenHeld
+        }
+    }
+
+    /// From `PushDelegate` when APNs registration fails (e.g. no `aps-environment` entitlement).
+    func pushRegistrationFailed(_ message: String) {
+        apnsTokenHex = nil
+        pushStatus = .failed(message)
+    }
+
+    private func registerPushTokenIfPossible() async {
+        guard authState == .paired, let hex = apnsTokenHex else { return }
+        guard let deviceId = await session.tokens.deviceId() else { return }
+        let api = session.api
+        let env = AppModel.pushEnvironment
+        do {
+            try await api.registerPushToken(deviceId: deviceId, token: hex, platform: .ios, environment: env)
+            pushStatus = .registered(env)
+        } catch let e as APIError {
+            pushStatus = .failed(e.userMessage)
+        } catch let err {
+            pushStatus = .failed(err.localizedDescription)
+        }
+    }
+
+    private func unregisterPushTokenBestEffort() async {
+        guard case .registered = pushStatus, let deviceId = await session.tokens.deviceId() else { return }
+        try? await session.api.unregisterPushToken(deviceId: deviceId)
     }
 
     /// Silent-push / foreground refetch pattern (PUSH-01): a push is only a SIGNAL — always refetch

@@ -21,7 +21,12 @@ final class WatchModel: ObservableObject {
 
     @Published private(set) var config: AppConfig
     @Published private(set) var session: AssistantSession
+    /// Honest APNs registration state (BUILD_SPEC §14 PUSH-01, best effort on watchOS).
+    @Published private(set) var pushStatus: PushRegistrationStatus = .waitingForToken
+    private var apnsTokenHex: String?
     private let tokenStore: KeychainTokenStore
+    /// The watch's own device identity keypair (Keychain, this device only; BUILD_SPEC §14).
+    private let deviceKeyStore = KeychainDeviceKeyStore()
     let connectivity = WatchConnectivityManager()
     private var periodicRefresh: Task<Void, Never>?
     /// Approval ids already shown to the user; a background refresh plays the approval haptic only
@@ -59,9 +64,74 @@ final class WatchModel: ObservableObject {
         if await session.isPaired() {
             authState = .paired
             await refresh()
+            registerForRemoteNotificationsIfPaired()
         } else {
             // Seed from the opportunistic snapshot if present, but we still need to pair to act.
             authState = .unpaired
+        }
+    }
+
+    // MARK: - Device identity (BUILD_SPEC §14)
+
+    /// Base64 of the 65-byte X9.63 P-256 public key this watch pairs with. Created on first use;
+    /// the private key never leaves the watch's Keychain.
+    func devicePublicKeyBase64() throws -> String {
+        try DeviceKey.loadOrCreate(store: deviceKeyStore).publicKeyBase64
+    }
+
+    /// Called by the pairing screen after `completePairing` succeeded.
+    func didPair() async {
+        authState = .paired
+        await refresh()
+        registerForRemoteNotificationsIfPaired()
+    }
+
+    // MARK: - Push token (PUSH-01, best effort: watchOS budgets background pushes)
+
+    /// Same rule as the iPhone: Debug builds carry the `development` aps-environment (sandbox),
+    /// Release/TestFlight builds `production`. See `AppModel.pushEnvironment` for the nuance.
+    static let pushEnvironment: PushEnvironment = {
+        #if DEBUG
+        return .sandbox
+        #else
+        return .production
+        #endif
+    }()
+
+    /// Asks APNs for a token; the answer lands in `WatchDelegate` → `receivedPushToken` /
+    /// `pushRegistrationFailed`. Without the Push Notifications capability on the watch target
+    /// (not yet in project.yml) this fails fast and `pushStatus` says so.
+    func registerForRemoteNotificationsIfPaired() {
+        guard authState == .paired else { return }
+        WKApplication.shared().registerForRemoteNotifications()
+    }
+
+    func receivedPushToken(_ hex: String) async {
+        apnsTokenHex = hex
+        if authState == .paired {
+            await registerPushTokenIfPossible()
+        } else {
+            pushStatus = .tokenHeld
+        }
+    }
+
+    func pushRegistrationFailed(_ message: String) {
+        apnsTokenHex = nil
+        pushStatus = .failed(message)
+    }
+
+    private func registerPushTokenIfPossible() async {
+        guard authState == .paired, let hex = apnsTokenHex else { return }
+        guard let deviceId = await session.tokens.deviceId() else { return }
+        let api = session.api
+        let env = WatchModel.pushEnvironment
+        do {
+            try await api.registerPushToken(deviceId: deviceId, token: hex, platform: .watchos, environment: env)
+            pushStatus = .registered(env)
+        } catch let e as APIError {
+            pushStatus = .failed(e.userMessage)
+        } catch let err {
+            pushStatus = .failed(err.localizedDescription)
         }
     }
 

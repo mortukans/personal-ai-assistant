@@ -121,6 +121,52 @@ calls `POST /v1/workers/pair/finish`, prints `WORKER_ID=…`, and — only with
 **The token is never printed or logged.** `--backend` defaults to `BACKEND_URL` from the
 environment / `.env`; `--name` defaults to the hostname.
 
+### Secrets in the OS credential store (`WORKER_SECRETS_BACKEND=keyring`)
+
+```powershell
+pip install -e ".[keyring]"                       # optional extra: keyring>=25 (imported lazily)
+python -m worker.pair <challenge> --write-keyring --write-env .env
+```
+
+With `WORKER_SECRETS_BACKEND=keyring` the worker reads `WORKER_TOKEN` and
+`ANTHROPIC_API_KEY` from the OS credential store (Windows Credential Manager, macOS
+Keychain, Secret Service): service **`assistant-worker`**, username = the variable
+name. Everything else still comes from env/`.env`. A value present in the store wins; a
+missing entry falls back to env/`.env`. `--write-keyring` stores the token there; with
+`--write-env` as well, `.env` receives only `WORKER_ID` and
+`WORKER_SECRETS_BACKEND=keyring`. Store the API key with the package's own CLI:
+`keyring set assistant-worker ANTHROPIC_API_KEY`. The Phase 4 environment scrub is
+unchanged: after startup the values exist only in `Settings`. A missing package or
+unusable backend is a clear startup error, never a silent fallback. `.env` stays the
+default and documented path.
+
+### Rotate the worker token
+
+```powershell
+python -m worker.rotate --write-env .env          # or: --write-keyring   (or both)
+# python -m worker.rotate [--env PATH] [--backend URL] [--worker-id ID] --write-env PATH | --write-keyring
+```
+
+Reads the current credentials exactly like the worker (`.env` + environment, or the
+credential store), calls `POST /v1/workers/{id}/token/rotate` with the current token and
+stores the new one where asked. **The new token is never printed.** The backend keeps the
+old token alive for a short grace period (60 s by default) and then kills it, so the CLI
+refuses to run without a destination (exit 2). Exit 1 = the backend refused (a 401 means
+the current token is already dead: re-pair); exit 3 = rotated but the new token could not
+be stored (re-pair after the grace period). Restart the worker afterwards.
+
+### Pause, resume, revoke (from the phone)
+
+The heartbeat response carries `paused` (server kill switch, BUILD_SPEC §14). While paused
+the worker keeps heartbeating and delivering spooled results but **never calls
+`next-task`**; the change is logged once each way and the job already running finishes
+normally. The loop also waits for its first heartbeat before the first claim, so a paused
+or revoked worker never claims anything. A `401` on heartbeat or `next-task` (the PC was
+removed, or the token was rotated past its grace) takes the heartbeat-failure path: the
+running job is canceled (its result is spooled, since the token cannot deliver it), the
+loop exits with the reason logged, and the process ends with exit code 3 instead of
+spinning on a dead token.
+
 ## Run
 
 ```powershell
@@ -199,6 +245,7 @@ pytest                            # offline; uses a stub backend (no real server
 | (spool) | Undeliverable result spooled and re-submitted with the same key; 404/409 drops | `tests/test_spool.py` |
 | (cap)   | Runtime cap / `CancelledError` kills the child tree; no tests run after cancel | `tests/test_runner_cancel.py` |
 | (pair)  | `worker.pair` CLI against the stub backend; token never printed | `tests/test_pair.py` |
+| (p6)    | Paused worker heartbeats but never claims, logs once per change, resumes; revoked (401) worker stops cleanly without spinning, mid-job cancel + spooled result; `worker.rotate` writes/never prints the token, refuses without a destination, clear 401 message; keyring backend (fake module), scrub still applies, missing package is a clear error; tag-only mock mode | `tests/test_phase6_hardening.py` |
 | (sdk)   | Real adapter against a fake `claude_agent_sdk`: exact `ClaudeAgentOptions`, hook decision table (allowlisted command allowed; `git push`, unlisted Bash, `..\..\.env`, absolute path outside the worktree, symlink escape, `WebFetch` without `network_access` denied), error `ResultMessage` → `failed` with no tests run, worker-requested interrupt → `canceled`, `interrupt()` before teardown, progress events | `tests/test_claude_sdk_adapter.py` |
 | (guard) | Startup env scrub, absolute executables / refuse to start, `run_tests`/`run_build` enforced, worktree under `WORKER_WORKTREE_DIR`, caches excluded from the patch, unauthorized commit / push → `failed` | `tests/test_phase4_guards.py` |
 
@@ -209,10 +256,11 @@ Plus allowlist, client retry/idempotency/long-poll, config, kill-switch, and ada
 `CLAUDE_ADAPTER` selects the Tier-2 adapter:
 
 - **`mock`** (default) — deterministic, offline. With `WORKER_MOCK_MODE=auto` (default)
-  the mode is chosen by an instruction keyword (whole-word `timeout`/`hang`,
-  `fail`/`failure`, else success — `scripts/e2e_demo.py` relies on this). Set
+  the failure/timeout modes are selected **only** by an explicit tag at the start of the
+  instruction: `[mock:failure] …` or `[mock:timeout] …` (case-insensitive; `scripts/e2e_demo.py`
+  uses them). Plain words like "failing" or "hang" never change behaviour. Set
   `WORKER_MOCK_MODE=success|failure|timeout` to force one mode and ignore the
-  instruction. After `cancel()` the mock never starts the test command.
+  instruction and its tag. After `cancel()` the mock never starts the test command.
 - **`claude_agent_sdk`** — the real `claude-agent-sdk` package (Claude Code as a
   library), pinned `>=0.2.189,<0.3` and verified against the SDK reference
   (`ClaudeSDKClient`, `ClaudeAgentOptions`, `ResultMessage`, `PreToolUse` hooks).

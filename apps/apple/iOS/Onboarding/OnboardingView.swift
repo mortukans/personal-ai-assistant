@@ -116,9 +116,9 @@ struct OnboardingView: View {
     private func finishPairing() async {
         busy = true; defer { busy = false }
         do {
-            // XCODE/VERIFY: generate a real device keypair (CryptoKit) and send the public key.
-            // The private key stays in the Secure Enclave / Keychain. Placeholder below.
-            let publicKey = DeviceKey.ensurePublicKeyBase64()
+            // Real P-256 device key (CryptoKit): created on first use, private key kept in the
+            // Keychain (this device only), base64 X9.63 public key sent (BUILD_SPEC §14).
+            let publicKey = try model.devicePublicKeyBase64()
             let req = PairFinishRequest(pairingCode: PairingCode.normalize(code),
                                         deviceType: .iphone,
                                         publicKey: publicKey,
@@ -132,22 +132,10 @@ struct OnboardingView: View {
             default:
                 error = e.userMessage
             }
+        } catch let e as DeviceKeyError {
+            error = "Couldn't create this device's key in the Keychain (\(String(describing: e))). Nothing was paired."
         } catch let err {
             error = err.localizedDescription
         }
-    }
-}
-
-/// Minimal device-key seam. VERIFY: replace with CryptoKit `SecureEnclave.P256.Signing.PrivateKey`
-/// (fallback to `P256` where the enclave is unavailable), persisting only the private key reference
-/// in the Keychain and sending the base64 public key. This stub returns a stable per-install key.
-enum DeviceKey {
-    static func ensurePublicKeyBase64() -> String {
-        let defaults = UserDefaults.standard
-        let key = "devicePublicKeyB64"
-        if let existing = defaults.string(forKey: key) { return existing }
-        let random = Data((0..<32).map { _ in UInt8.random(in: 0...255) }).base64EncodedString()
-        defaults.set(random, forKey: key)
-        return random
     }
 }

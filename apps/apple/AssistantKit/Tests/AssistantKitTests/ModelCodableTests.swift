@@ -219,6 +219,39 @@ final class ModelCodableTests: XCTestCase {
         XCTAssertNil(list[1].lastMessageAt)
     }
 
+    // MARK: - Phase 6 (BUILD_SPEC §14): Worker.paused, Device.public_key_fingerprint
+
+    func testWorkerPausedDecodesAndDefaultsToFalseWhenAbsent() throws {
+        let paused = #"{"id":"w1","name":"PC","platform":"windows","capabilities":["read_repo"],"last_heartbeat":"2026-12-04T12:00:00Z","online":true,"revoked_at":null,"paused":true}"#
+        let w = try Wire.decoder.decode(Worker.self, from: Data(paused.utf8))
+        XCTAssertTrue(w.paused)
+        XCTAssertTrue(w.isOnline())      // paused workers still heartbeat
+        XCTAssertTrue(w.isActive)
+
+        let legacy = #"{"id":"w2","name":"Old","platform":"macos","capabilities":[],"last_heartbeat":null,"online":null,"revoked_at":null}"#
+        let old = try Wire.decoder.decode(Worker.self, from: Data(legacy.utf8))
+        XCTAssertFalse(old.paused, "older backends omit `paused`; must default to false")
+
+        // Round trip keeps the flag and encodes the contract key.
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Wire.encoder.encode(w)) as? [String: Any])
+        XCTAssertEqual(json["paused"] as? Bool, true)
+        XCTAssertEqual(try Wire.decoder.decode(Worker.self, from: Wire.encoder.encode(w)), w)
+    }
+
+    func testDevicePublicKeyFingerprintIsOptional() throws {
+        let withFP = #"{"id":"d1","type":"iphone","name":"My iPhone","last_seen_at":"2026-12-04T12:00:00Z","revoked_at":null,"public_key_fingerprint":"0123456789abcdef"}"#
+        let d = try Wire.decoder.decode(Device.self, from: Data(withFP.utf8))
+        XCTAssertEqual(d.publicKeyFingerprint, "0123456789abcdef")
+        XCTAssertTrue(d.isActive)
+
+        let devBootstrap = #"{"id":"d0","type":"iphone","name":"dev","last_seen_at":null,"revoked_at":null,"public_key_fingerprint":null}"#
+        XCTAssertNil(try Wire.decoder.decode(Device.self, from: Data(devBootstrap.utf8)).publicKeyFingerprint)
+
+        let legacy = #"{"id":"d2","type":"watch","name":"Watch","last_seen_at":null,"revoked_at":null}"#
+        XCTAssertNil(try Wire.decoder.decode(Device.self, from: Data(legacy.utf8)).publicKeyFingerprint)
+        XCTAssertEqual(try Wire.decoder.decode(Device.self, from: Wire.encoder.encode(d)), d)
+    }
+
     func testUnknownEventTypeDoesNotCrash() throws {
         let json = #"{"event_id":"e","task_id":"t","sequence":99,"type":"task.future_thing","occurred_at":"2026-12-02T12:00:00Z"}"#
         let event = try Wire.decoder.decode(Event.self, from: Data(json.utf8))

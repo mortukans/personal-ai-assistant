@@ -48,6 +48,47 @@ class FakeBackend:
         # approval (hash = sha256("<task_id>|<action_summary>")) and parks the task.
         self.approval_ttl_seconds: float = 300.0
         self.approvals: dict[str, dict[str, Any]] = {}  # approval id -> approval
+        # Phase 6 (BUILD_SPEC §14): server kill switch, revocation, token rotation.
+        self.paused: bool = False  # heartbeat -> {"ok": true, "paused": true}; next-task 204
+        self.revoked: bool = False  # every worker-auth route -> 401
+        # Token check: None = accept any bearer (legacy tests); otherwise the bearer must be
+        # the current token or a previous one still inside its grace window.
+        self.current_token: str | None = None
+        self.previous_tokens: set[str] = set()
+        self.rotations: list[str] = []  # worker ids that rotated
+        self.unauthorized_hits: list[str] = []  # paths answered with 401
+
+    # -- Phase 6 driving helpers --------------------------------------------
+
+    def enforce_token(self, token: str = "worker-token") -> None:
+        """Only ``token`` (plus rotated-out tokens in grace) is accepted from now on."""
+        self.current_token = token
+
+    def revoke(self) -> None:
+        """``DELETE /v1/workers/{id}`` happened: the token is dead for every route."""
+        self.revoked = True
+
+    def expire_grace(self) -> None:
+        """The rotation grace window elapsed: previous tokens stop working."""
+        self.previous_tokens.clear()
+
+    def _bearer(self, request: httpx.Request) -> str:
+        auth = request.headers.get("Authorization", "")
+        return auth[len("Bearer "):] if auth.startswith("Bearer ") else ""
+
+    def _authorized(self, request: httpx.Request) -> bool:
+        if self.revoked:
+            return False
+        if self.current_token is None:
+            return True
+        token = self._bearer(request)
+        return token == self.current_token or token in self.previous_tokens
+
+    def _unauthorized(self, path: str) -> httpx.Response:
+        self.unauthorized_hits.append(path)
+        return httpx.Response(
+            401, json={"error": {"code": "unauthorized", "message": "invalid worker token"}}
+        )
 
     # -- driving helpers -----------------------------------------------------
 
@@ -134,15 +175,31 @@ class FakeBackend:
                 200, json={"worker_id": "w-paired", "worker_token": "wtok-" + uuid.uuid4().hex}
             )
 
+        # Everything below is worker-authenticated (the pair route above is not).
+        if not self._authorized(request):
+            return self._unauthorized(path)
+
         if method == "POST" and path.endswith("/heartbeat"):
             self.heartbeats += 1
             if self.fail_heartbeats:
                 return httpx.Response(503, json={"error": {"code": "down", "message": "no"}})
-            return httpx.Response(200, json={"ok": True})
+            return httpx.Response(200, json={"ok": True, "paused": self.paused})
+
+        if method == "POST" and path.endswith("/token/rotate"):
+            worker_id = path.split("/")[3]
+            self.rotations.append(worker_id)
+            new_token = "wtok-rotated-" + uuid.uuid4().hex
+            old = self._bearer(request)
+            if self.current_token is not None:
+                self.previous_tokens.add(self.current_token)  # 60 s grace in the real backend
+            elif old:
+                self.previous_tokens.add(old)
+            self.current_token = new_token
+            return httpx.Response(200, json={"worker_id": worker_id, "worker_token": new_token})
 
         if method == "GET" and path == "/v1/workers/next-task":
             self.next_task_waits.append(request.url.params.get("wait"))
-            if not self.queue:
+            if self.paused or not self.queue:
                 return httpx.Response(204)
             task_id = self.queue.pop(0)
             return httpx.Response(200, json=self._claimed(task_id))

@@ -15,10 +15,8 @@ struct TasksView: View {
 
     private static let refreshInterval: Duration = .seconds(10)
 
-    private var filtered: [AssistantTask] {
-        guard let filter else { return model.taskStore.tasks }
-        return model.taskStore.tasks.filter { $0.state == filter }
-    }
+    /// Local filter over the store's UNFILTERED list (never a server-side filtered fetch).
+    private var filtered: [AssistantTask] { model.taskStore.tasks(filteredBy: filter) }
 
     var body: some View {
         NavigationStack(path: $path) {

@@ -45,6 +45,14 @@ public final class TaskStore: ObservableObject {
         } catch { self.lastError = .transport(error.localizedDescription) }
     }
 
+    /// The list a screen should show for a state filter. Always derived from the UNFILTERED
+    /// `tasks` (the server is never asked for a filtered list on the user's behalf), so switching
+    /// filters is instant and never changes what other screens see (review finding 3.1).
+    public func tasks(filteredBy state: TaskState?) -> [AssistantTask] {
+        guard let state else { return tasks }
+        return tasks.filter { $0.state == state }
+    }
+
     public func loadDetail(_ id: String) async {
         do {
             let detail = try await client.taskDetail(id)

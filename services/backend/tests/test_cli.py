@@ -13,7 +13,7 @@ from app.config import get_settings
 from app.db import Device, PairingCode, User
 from app.main import create_app
 
-from .conftest import _make_env
+from .conftest import _make_env, valid_public_key
 
 CODE_RE = re.compile(r"^[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}$")
 CHALLENGE_RE = re.compile(r"^[0-9a-f]{32}$")
@@ -56,7 +56,7 @@ def test_main_pair_code_output_and_pairing_roundtrip(tmp_path):
     with TestClient(create_app()) as client:
         r = client.post("/v1/auth/device/pair/finish", json={
             "pairing_code": code.upper(), "device_type": "iphone",
-            "public_key": "pk", "device_name": "Phone",
+            "public_key": valid_public_key(), "device_name": "Phone",
         })
         assert r.status_code == 200, r.text
         tokens = r.json()

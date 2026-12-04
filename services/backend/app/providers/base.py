@@ -49,5 +49,6 @@ class SpeechToText(Protocol):
 @runtime_checkable
 class TextToSpeech(Protocol):
     name: str
+    media_type: str  # audio/wav (mock) | audio/mpeg (real providers)
 
     async def synthesize(self, text: str, *, voice: str | None = None) -> bytes: ...

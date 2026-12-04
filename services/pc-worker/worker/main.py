@@ -11,6 +11,12 @@ decides. It pushes ONLY on an approval whose ``action_hash`` equals its own
 sha256 of ``"<task_id>|git push origin <branch>"``; a rejection or expiry skips the
 push and the task still completes (the commit is valid work). The wait never
 counts against the runtime cap.
+
+Server kill switch and revocation (BUILD_SPEC §14): the heartbeat response carries
+``paused``; while paused the worker keeps heartbeating but never calls ``next-task``
+(logged once per change). A 401 from heartbeat or next-task means the token was
+revoked (or rotated past its grace): the running job is canceled through the
+heartbeat-failure path and the run loop exits; it does not spin on a dead token.
 """
 
 from __future__ import annotations
@@ -46,6 +52,7 @@ from worker.models import (
     WorkerEvent,
 )
 from worker.security.allowlist import PUSH_REMOTE
+from worker.security.keyring_store import KeyringUnavailable
 from worker.security.killswitch import KillSwitch
 from worker.security.secrets import scrub_secret_env
 from worker.spool import ResultSpool, resubmit_spooled
@@ -702,17 +709,54 @@ class Worker:
         # breather so a short/misconfigured server timeout can't become a hot loop.
         self.idle_pause_seconds = max(float(settings.idle_pause_seconds), 0.0)
         self.heartbeat_failures = 0
+        # Server kill switch (BUILD_SPEC §14): set from the heartbeat response. While
+        # True the loop never calls next-task; the heartbeat keeps running.
+        self.paused = False
+        # Set once the first heartbeat has been answered (ok or not) so the loop never
+        # claims before it knows whether it is paused or revoked.
+        self._first_heartbeat = asyncio.Event()
+        # Why the loop stopped on its own (revocation); None for an operator stop.
+        self.stop_reason: str | None = None
 
     def stop(self) -> None:
+        self._stop.set()
+
+    def _set_paused(self, paused: bool) -> None:
+        if paused == self.paused:
+            return
+        self.paused = paused
+        if paused:
+            log.warning("worker paused by the backend: not claiming tasks until resumed")
+        else:
+            log.info("worker resumed by the backend: claiming tasks again")
+
+    def _on_unauthorized(self, where: str, exc: BackendError) -> None:
+        """The token is dead (revoked, or rotated past its grace): stop, don't spin."""
+        if self.stop_reason is None:
+            self.stop_reason = (
+                f"worker token rejected by the backend on {where} (401): revoked or rotated; "
+                "re-pair with `python -m worker.pair` or rotate with `python -m worker.rotate`"
+            )
+            log.error("%s; stopping", self.stop_reason)
+        # Same path as a lost lease: whatever runs now must stop; the backend re-queues it.
+        self.heartbeat_failures = max(
+            self.heartbeat_failures, int(self.settings.heartbeat_failures_to_cancel)
+        )
+        self.executor.request_cancel("worker token revoked (401 on heartbeat); lease lost")
         self._stop.set()
 
     async def _heartbeat_loop(self) -> None:
         limit = max(int(self.settings.heartbeat_failures_to_cancel), 1)
         while not self._stop.is_set():
             try:
-                await self.client.heartbeat(self.settings.worker_id)
+                status = await self.client.heartbeat(self.settings.worker_id)
                 self.heartbeat_failures = 0
+                self._set_paused(status.paused)
             except BackendError as exc:
+                if exc.unauthorized:
+                    self._on_unauthorized("heartbeat", exc)
+                    self._first_heartbeat.set()
+                    return
                 self.heartbeat_failures += 1
                 log.warning("heartbeat failed (%d/%d): %s", self.heartbeat_failures, limit, exc)
                 if self.heartbeat_failures == limit:
@@ -721,12 +765,22 @@ class Worker:
                     self.executor.request_cancel(
                         f"{limit} consecutive heartbeat failures; lease presumed lost"
                     )
+            finally:
+                self._first_heartbeat.set()
             try:
                 await asyncio.wait_for(
                     self._stop.wait(), timeout=self.settings.heartbeat_seconds
                 )
             except TimeoutError:
                 pass
+
+    async def _pause(self, seconds: float) -> None:
+        """Sleep, waking early on stop."""
+        if seconds <= 0:
+            await asyncio.sleep(0)
+            return
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(self._stop.wait(), timeout=seconds)
 
     def _lock_for(self, repo_path: str) -> asyncio.Lock:
         lock = self._repo_locks.get(repo_path)
@@ -742,21 +796,31 @@ class Worker:
         heartbeat = asyncio.ensure_future(self._heartbeat_loop())
         try:
             await self.drain_spool()  # once at startup, then every iteration
+            # Know whether we are paused/revoked before the first claim.
+            await self._first_heartbeat.wait()
             while not self._stop.is_set():
                 if self.killswitch.engaged():
                     log.warning(self.killswitch.reason())
-                    await asyncio.sleep(5)
+                    await self._pause(5)
                     continue
                 await self.drain_spool()
+                if self.paused:
+                    # Server kill switch: keep heartbeating (it clears the flag), never
+                    # claim. Spooled results above still get delivered.
+                    await self._pause(max(self.idle_pause_seconds, 0.5))
+                    continue
                 try:
                     claimed = await self.client.next_task(self.settings.worker_id)
                 except BackendError as exc:
+                    if exc.unauthorized:
+                        self._on_unauthorized("next-task", exc)
+                        break
                     log.warning("next-task failed: %s", exc)
-                    await asyncio.sleep(2)
+                    await self._pause(2)
                     continue
                 if claimed is None:
                     # 204 after the server-side long-poll (?wait=) expired.
-                    await asyncio.sleep(self.idle_pause_seconds)
+                    await self._pause(self.idle_pause_seconds)
                     continue
                 await self._dispatch(claimed)
         finally:
@@ -764,6 +828,8 @@ class Worker:
             with contextlib.suppress(asyncio.CancelledError):
                 await heartbeat
             await self.client.aclose()
+            if self.stop_reason is not None:
+                log.error("pc-worker stopped: %s", self.stop_reason)
 
     async def drain_spool(self) -> int:
         """Re-submit results that could not be delivered earlier (same Idempotency-Key)."""
@@ -815,7 +881,10 @@ def startup_settings(
     3. every allowlisted executable is resolved to an absolute path, or the worker
        refuses to start (``SystemExit``).
     """
-    settings = load_settings(environ=environ, dotenv_path=dotenv_path)
+    try:
+        settings = load_settings(environ=environ, dotenv_path=dotenv_path)
+    except KeyringUnavailable as exc:
+        raise SystemExit(f"WORKER_SECRETS_BACKEND=keyring: {exc}") from exc
     removed = scrub_secret_env(os.environ)
     if removed:
         log.info("scrubbed %d secret-hinted environment variable(s) from the process", len(removed))
@@ -835,7 +904,11 @@ def main() -> None:
     try:
         asyncio.run(worker.run())
     except KeyboardInterrupt:
-        pass
+        return
+    if worker.stop_reason is not None:
+        # Revoked: exit non-zero so a supervisor (Scheduled Task) records a failure
+        # instead of silently restarting a worker that can never authenticate again.
+        raise SystemExit(3)
 
 
 if __name__ == "__main__":

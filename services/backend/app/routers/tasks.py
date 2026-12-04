@@ -8,7 +8,7 @@ import json
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 
-from fastapi import APIRouter, Depends, Header, Request, Response
+from fastapi import APIRouter, Depends, Header, Query, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 from sqlmodel import Session
 from starlette.concurrency import run_in_threadpool
@@ -49,11 +49,24 @@ SSE_HEARTBEAT_SECONDS = 15.0
 
 @router.get("/v1/tasks", response_model=list[dict])
 def list_tasks(
+    response: Response,
     status: str | None = None,
+    limit: int = Query(
+        default=service.TASK_LIST_DEFAULT_LIMIT, ge=1, le=service.TASK_LIST_MAX_LIMIT
+    ),
+    before: str | None = Query(default=None, max_length=64),
     ctx: DeviceContext = Depends(require_device),
     session: Session = Depends(get_session),
 ) -> list[dict]:
-    rows = service.list_tasks(session, ctx.user, status)
+    """The owner's tasks, newest first (BUILD_SPEC §14).
+
+    ``limit`` defaults to 50 (max 200). ``before`` is a ``created_at`` cursor:
+    only tasks created strictly earlier are returned. When a full page came
+    back, ``X-Next-Before`` carries the cursor for the next page.
+    """
+    rows = service.list_tasks(session, ctx.user, status, limit=limit, before=before)
+    if len(rows) == limit:
+        response.headers["X-Next-Before"] = rows[-1].created_at
     return [task_out(t).model_dump() for t in rows]
 
 

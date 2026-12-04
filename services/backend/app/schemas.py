@@ -39,6 +39,11 @@ class DeviceOut(BaseModel):
     name: str | None = None
     last_seen_at: str | None = None
     revoked_at: str | None = None
+    # First 16 hex chars of sha256 over the raw 65-byte P-256 public key; null
+    # for devices whose stored key is not a valid key (e.g. the dev bootstrap).
+    public_key_fingerprint: str | None = None
+    # Whether a push token is registered (the token itself is never returned).
+    push_registered: bool = False
 
 
 class Me(BaseModel):
@@ -54,8 +59,15 @@ class PairStartOut(BaseModel):
 class DevicePairFinish(BaseModel):
     pairing_code: str
     device_type: Literal["iphone", "watch"]
+    # base64 of the 65-byte X9.63 (uncompressed, 0x04-prefixed) P-256 public key.
     public_key: str
     device_name: str
+
+
+class PushTokenIn(BaseModel):
+    token: str = Field(min_length=1, max_length=512)
+    platform: Literal["ios", "watchos"]
+    environment: Literal["sandbox", "production"]
 
 
 class TokenPair(BaseModel):
@@ -79,6 +91,13 @@ class WorkerOut(BaseModel):
     last_heartbeat: str | None = None
     online: bool = False
     revoked_at: str | None = None
+    # Server kill switch (BUILD_SPEC §14): a paused worker never claims.
+    paused: bool = False
+
+
+class WorkerTokenOut(BaseModel):
+    worker_id: str
+    worker_token: str
 
 
 class WorkerPairStartOut(BaseModel):
@@ -100,6 +119,8 @@ class WorkerPairFinishOut(BaseModel):
 
 class HeartbeatOut(BaseModel):
     ok: bool = True
+    # True while the owner has paused this worker: log it and do not claim.
+    paused: bool = False
 
 
 # ---- projects ------------------------------------------------------------
@@ -119,14 +140,23 @@ class ProjectCreate(BaseModel):
 
 # ---- tasks ---------------------------------------------------------------
 
+# Bounds enforced server-side (BUILD_SPEC §14); violations are a 422.
+INSTRUCTION_MAX_CHARS = 8000
+CLIENT_REQUEST_ID_MAX_CHARS = 128
+MAX_RUNTIME_MIN_SECONDS = 30
+MAX_RUNTIME_MAX_SECONDS = 86400
+
+
 class TaskCreate(BaseModel):
-    client_request_id: str
+    client_request_id: str = Field(min_length=1, max_length=CLIENT_REQUEST_ID_MAX_CHARS)
     project_id: str | None = None
     worker_id: str | None = None
     task_type: Literal["coding.request", "assistant.query"]
-    instruction: str = ""
+    instruction: str = Field(default="", max_length=INSTRUCTION_MAX_CHARS)
     requested_capabilities: list[Capability] = Field(default_factory=list)
-    max_runtime_seconds: int = 1800
+    max_runtime_seconds: int = Field(
+        default=1800, ge=MAX_RUNTIME_MIN_SECONDS, le=MAX_RUNTIME_MAX_SECONDS
+    )
     requires_review: bool = True
 
 
@@ -227,6 +257,7 @@ class EventOut(BaseModel):
 
 
 class EventCreate(BaseModel):
+    # Must be one of the contract's event types (state_machine.EVENT_TYPES); 422 otherwise.
     type: str
     payload: dict = Field(default_factory=dict)
 
@@ -300,6 +331,22 @@ class AssistantTurn(BaseModel):
     proposed_task: ProposedTask | None = None
     provider: str
     model: str
+
+
+# ---- me: export / delete (BUILD_SPEC §14) ---------------------------------
+
+class MeExport(BaseModel):
+    """The owner's data. Never tokens, token hashes, keys, push tokens or paths."""
+
+    exported_at: str
+    user: UserOut
+    devices: list[dict] = Field(default_factory=list)
+    workers: list[dict] = Field(default_factory=list)
+    projects: list[dict] = Field(default_factory=list)
+    tasks: list[dict] = Field(default_factory=list)
+    conversations: list[dict] = Field(default_factory=list)
+    approvals: list[dict] = Field(default_factory=list)
+    audit_events: list[dict] = Field(default_factory=list)
 
 
 # ---- integrations --------------------------------------------------------

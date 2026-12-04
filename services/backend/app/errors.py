@@ -11,10 +11,13 @@ from .logging_config import trace_id_var
 
 
 class ApiError(Exception):
-    def __init__(self, status: int, code: str, message: str) -> None:
+    def __init__(
+        self, status: int, code: str, message: str, *, headers: dict[str, str] | None = None
+    ) -> None:
         self.status = status
         self.code = code
         self.message = message
+        self.headers = headers or {}
         super().__init__(message)
 
 
@@ -47,8 +50,14 @@ def payload_too_large(message: str = "Payload too large") -> ApiError:
     return ApiError(413, "payload_too_large", message)
 
 
-def rate_limited(message: str = "Too many requests") -> ApiError:
-    return ApiError(429, "rate_limited", message)
+def unsupported_media_type(message: str = "Unsupported media type") -> ApiError:
+    return ApiError(415, "unsupported_media_type", message)
+
+
+def rate_limited(message: str = "Too many requests", *, retry_after: int = 1) -> ApiError:
+    return ApiError(
+        429, "rate_limited", message, headers={"Retry-After": str(max(1, int(retry_after)))}
+    )
 
 
 _DEFAULT_CODES = {
@@ -58,6 +67,7 @@ _DEFAULT_CODES = {
     404: "not_found",
     409: "conflict",
     413: "payload_too_large",
+    415: "unsupported_media_type",
     422: "validation_error",
     429: "rate_limited",
 }
@@ -69,7 +79,9 @@ def install_error_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(ApiError)
     async def _api_error(_req: Request, exc: ApiError) -> JSONResponse:
-        return JSONResponse(status_code=exc.status, content=_body(exc.code, exc.message))
+        return JSONResponse(
+            status_code=exc.status, content=_body(exc.code, exc.message), headers=exc.headers
+        )
 
     @app.exception_handler(IllegalTransition)
     async def _illegal_transition(_req: Request, exc: IllegalTransition) -> JSONResponse:
