@@ -131,6 +131,94 @@ final class ModelCodableTests: XCTestCase {
         XCTAssertFalse(decided.isActionable(asOf: now))                       // already decided
     }
 
+    // MARK: - Phase 5 (BUILD_SPEC §13): assistant turns, proposed tasks, last_approval
+
+    func testAssistantTurnAnswerDecodesWithNullProposedTask() throws {
+        let json = #"{"turn_id":"turn-1","conversation_id":"c-1","answer_text":"It is 3pm.","proposed_task":null,"provider":"mock","model":"mock-1"}"#
+        let turn = try Wire.decoder.decode(AssistantTurn.self, from: Data(json.utf8))
+        XCTAssertEqual(turn.turnId, "turn-1")
+        XCTAssertEqual(turn.conversationId, "c-1")
+        XCTAssertEqual(turn.answerText, "It is 3pm.")
+        XCTAssertNil(turn.proposedTask)
+        XCTAssertEqual(turn.provider, "mock")
+        XCTAssertEqual(turn.model, "mock-1")
+        let again = try Wire.decoder.decode(AssistantTurn.self, from: Wire.encoder.encode(turn))
+        XCTAssertEqual(again, turn)
+    }
+
+    func testAssistantTurnProposedTaskDecodesAndRoundTrips() throws {
+        let json = #"{"turn_id":"turn-2","conversation_id":"c-1","answer_text":null,"proposed_task":{"task_type":"coding.request","project_id":"p-1","project_name":"backend","instruction":"run tests on backend","requested_capabilities":["read_repo","edit_branch","run_tests"],"max_runtime_seconds":1800,"requires_review":true,"reason":"names project backend and asks to run tests"},"provider":"mock","model":"mock-1"}"#
+        let turn = try Wire.decoder.decode(AssistantTurn.self, from: Data(json.utf8))
+        XCTAssertNil(turn.answerText)
+        let proposed = try XCTUnwrap(turn.proposedTask)
+        XCTAssertEqual(proposed.taskType, .codingRequest)
+        XCTAssertEqual(proposed.projectId, "p-1")
+        XCTAssertEqual(proposed.projectName, "backend")
+        XCTAssertEqual(proposed.instruction, "run tests on backend")
+        XCTAssertEqual(proposed.requestedCapabilities, [.readRepo, .editBranch, .runTests])
+        XCTAssertEqual(proposed.maxRuntimeSeconds, 1800)
+        XCTAssertTrue(proposed.requiresReview)
+        XCTAssertEqual(proposed.reason, "names project backend and asks to run tests")
+        XCTAssertEqual(proposed.displayLine, "backend: run tests on backend")
+        let again = try Wire.decoder.decode(AssistantTurn.self, from: Wire.encoder.encode(turn))
+        XCTAssertEqual(again, turn)
+    }
+
+    func testTaskCreateFromProposedTaskMintsOwnClientRequestId() throws {
+        let proposed = ProposedTask(projectId: "p-1", projectName: "backend", instruction: "fix the date test",
+                                    requestedCapabilities: [.readRepo, .editBranch], maxRuntimeSeconds: 600,
+                                    requiresReview: false, reason: "r")
+        let a = TaskCreate(from: proposed)
+        let b = TaskCreate(from: proposed)
+        XCTAssertNotEqual(a.clientRequestId, b.clientRequestId)   // fresh key per confirmation
+        XCTAssertEqual(a.projectId, "p-1")
+        XCTAssertNil(a.workerId)
+        XCTAssertEqual(a.taskType, .codingRequest)
+        XCTAssertEqual(a.instruction, "fix the date test")
+        XCTAssertEqual(a.requestedCapabilities, [.readRepo, .editBranch])
+        XCTAssertEqual(a.maxRuntimeSeconds, 600)
+        XCTAssertFalse(a.requiresReview)
+        let pinned = TaskCreate(from: proposed, clientRequestId: "req-9", workerId: "w-1")
+        XCTAssertEqual(pinned.clientRequestId, "req-9")
+        XCTAssertEqual(pinned.workerId, "w-1")
+        // Wire shape: snake_case keys, no turn id anywhere.
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Wire.encoder.encode(pinned)) as? [String: Any])
+        XCTAssertEqual(json["client_request_id"] as? String, "req-9")
+        XCTAssertEqual(json["project_id"] as? String, "p-1")
+        XCTAssertEqual(json["task_type"] as? String, "coding.request")
+        XCTAssertNil(json["turn_id"])
+    }
+
+    func testTaskDetailDecodesLastApprovalWithDecidedBy() throws {
+        let json = #"{"id":"t-5","task_type":"coding.request","state":"running","project_id":"p1","worker_id":"w1","instruction":"push it","requested_capabilities":["git_push"],"created_at":"2026-12-04T12:00:00Z","updated_at":"2026-12-04T12:05:00Z","pending_approval":null,"last_approval":{"id":"a9","task_id":"t-5","action_summary":"git push origin ai/task-t-5-a1","action_hash":"h9","risk_level":"git_write","expires_at":"2026-12-04T12:10:00Z","nonce":"n9","decision":"rejected","decided_at":"2026-12-04T12:04:00Z","decided_by":"d-phone"}}"#
+        let detail = try Wire.decoder.decode(TaskDetail.self, from: Data(json.utf8))
+        XCTAssertNil(detail.pendingApproval)
+        let last = try XCTUnwrap(detail.lastApproval)
+        XCTAssertEqual(last.decision, .rejected)
+        XCTAssertEqual(last.decidedBy, "d-phone")
+        XCTAssertNotNil(last.decidedAt)
+        XCTAssertTrue(last.isDecided)
+        XCTAssertEqual(last.actionSummary, "git push origin ai/task-t-5-a1")
+        // A rejection returns the task to `running`, not `failed` (BUILD_SPEC §13).
+        XCTAssertEqual(detail.task.state, .running)
+        let again = try Wire.decoder.decode(TaskDetail.self, from: Wire.encoder.encode(detail))
+        XCTAssertEqual(again, detail)
+    }
+
+    func testTaskDetailLastApprovalAbsentIsNil() throws {
+        let json = #"{"id":"t-6","task_type":"coding.request","state":"queued","project_id":null,"worker_id":null,"instruction":"x","requested_capabilities":[],"created_at":"2026-12-04T12:00:00Z","updated_at":"2026-12-04T12:00:00Z"}"#
+        let detail = try Wire.decoder.decode(TaskDetail.self, from: Data(json.utf8))
+        XCTAssertNil(detail.lastApproval)
+    }
+
+    func testConversationSummaryDecodes() throws {
+        let json = #"[{"id":"c-2","created_at":"2026-12-04T12:00:00Z","last_message_at":"2026-12-04T12:30:00Z"},{"id":"c-1","created_at":"2026-12-03T12:00:00Z","last_message_at":null}]"#
+        let list = try Wire.decoder.decode([ConversationSummary].self, from: Data(json.utf8))
+        XCTAssertEqual(list.map(\.id), ["c-2", "c-1"])
+        XCTAssertNotNil(list[0].lastMessageAt)
+        XCTAssertNil(list[1].lastMessageAt)
+    }
+
     func testUnknownEventTypeDoesNotCrash() throws {
         let json = #"{"event_id":"e","task_id":"t","sequence":99,"type":"task.future_thing","occurred_at":"2026-12-02T12:00:00Z"}"#
         let event = try Wire.decoder.decode(Event.self, from: Data(json.utf8))

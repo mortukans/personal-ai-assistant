@@ -16,6 +16,10 @@ Checks (all offline, no credentials):
      a restarted worker completes attempt 2
   J  real artifacts: the diff and command logs are uploaded, listed, downloadable (Phase 3)
   L  edit retention: git_commit granted -> branch-local commit kept; otherwise branch deleted
+  M  approval loop (Phase 5): git_commit+git_push -> awaiting_approval, the exact command in
+     GET /v1/approvals; approve -> real push into a bare origin (evidence); reject -> no push
+  N  intent step (Phase 5): /v1/assistant/turns proposes a task or answers, never enqueues;
+     an assistant.query task is answered inline and never claimed
 
 Run from the repo root:  python scripts/e2e_demo.py      (exit 0 = all checks passed)
 """
@@ -39,6 +43,7 @@ BACKEND_DIR = ROOT / "services" / "backend"
 WORKER_DIR = ROOT / "services" / "pc-worker"
 VAR = ROOT / "var"
 DEMO_REPO = VAR / "demo-repo"
+DEMO_ORIGIN = VAR / "demo-origin.git"  # bare remote: the only push target (Phase 5)
 PORT = 8077
 BASE = f"http://localhost:{PORT}"
 LEASE_SECONDS = 6  # short lease so the recovery drill finishes in seconds
@@ -75,16 +80,30 @@ def git(*args: str, cwd: Path) -> None:
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+def git_out(*args: str, cwd: Path) -> str:
+    proc = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
+    return proc.stdout.strip() if proc.returncode == 0 else ""
+
+
 def make_demo_repo() -> None:
     _rmtree(DEMO_REPO)
+    _rmtree(DEMO_ORIGIN)
     DEMO_REPO.mkdir(parents=True, exist_ok=True)
     (DEMO_REPO / "test_demo.py").write_text("def test_math():\n    assert 1 + 1 == 2\n", encoding="utf-8")
     (DEMO_REPO / "README.md").write_text("# Disposable demo repo\n", encoding="utf-8")
     git("init", "-q", "-b", "main", cwd=DEMO_REPO)
+    # Deep checkout path + long per-attempt branch names: let git write
+    # refs/remotes/origin/ai/task-<uuid>-a1 on Windows (the push evidence).
+    git("config", "core.longpaths", "true", cwd=DEMO_REPO)
     git("config", "user.email", "dev@example.com", cwd=DEMO_REPO)
     git("config", "user.name", "dev", cwd=DEMO_REPO)
     git("add", "-A", cwd=DEMO_REPO)
     git("commit", "-q", "-m", "seed", cwd=DEMO_REPO)
+    git("init", "-q", "--bare", str(DEMO_ORIGIN), cwd=VAR)
+    # The receiving side writes objects under its own (possibly deep) path; on Windows
+    # that trips the 260-char limit unless the bare repo opts into long paths.
+    git("config", "core.longpaths", "true", cwd=DEMO_ORIGIN)
+    git("remote", "add", "origin", str(DEMO_ORIGIN), cwd=DEMO_REPO)
 
 
 def wait_health(timeout: float = 40.0) -> bool:
@@ -155,6 +174,8 @@ def main() -> int:
         print("1. Disposable git repo")
         make_demo_repo()
         check("git repo created with a committed passing test", (DEMO_REPO / ".git").is_dir())
+        check("bare origin remote registered (push target)",
+              git_out("config", "--get", "remote.origin.url", cwd=DEMO_REPO) == str(DEMO_ORIGIN))
 
         print("2. Start backend (dev routes on, short lease for the recovery drill)")
         benv = dict(os.environ)
@@ -177,7 +198,7 @@ def main() -> int:
 
         print("4. Register disposable repo as a project")
         proj = api.post(f"{BASE}/v1/projects", json={
-            "display_name": "Demo repo", "worker_id": worker_id, "path_key": "demo"}).json()
+            "display_name": "demo", "worker_id": worker_id, "path_key": "demo"}).json()
         project_id = proj["id"]
         check("project created", bool(project_id), f"id={project_id}")
 
@@ -342,6 +363,100 @@ def main() -> int:
               di.get("state") == "completed" and len(claims) >= 2
               and "AI_TASK_NOTES.md" in (res_i.get("files_changed") or []),
               f"state={di.get('state')} claims={len(claims)} branch={res_i.get('branch')}")
+
+        # --- M: approval loop (Phase 5) ------------------------------------------
+        print("13. git_commit + git_push: the push is held for approval; approve -> real push")
+
+        def submit_push_task(instruction: str) -> str:
+            r = api.post(f"{BASE}/v1/tasks", json={
+                "client_request_id": str(uuid.uuid4()), "project_id": project_id, "worker_id": worker_id,
+                "task_type": "coding.request", "instruction": instruction,
+                "requested_capabilities": caps + ["git_commit", "git_push"],
+                "max_runtime_seconds": 60, "requires_review": True,
+            })
+            return r.json()["id"]
+
+        def approval_for(task_id: str) -> dict:
+            r = api.get(f"{BASE}/v1/approvals")
+            rows = r.json() if r.status_code == 200 else []
+            return next((a for a in rows if a.get("task_id") == task_id), {})
+
+        tm = submit_push_task("Add a note, commit it and push the branch.")
+        branch_m = f"ai/task-{tm}-a1"
+        waiting = poll_until(api, tm, {"awaiting_approval"} | TERMINAL, timeout=60)
+        appr = approval_for(tm)
+        check("M1a: task parked in awaiting_approval with the exact command listed",
+              waiting.get("state") == "awaiting_approval"
+              and appr.get("action_summary") == f"git push origin {branch_m}"
+              and appr.get("decision") is None,
+              f"state={waiting.get('state')} action_summary={appr.get('action_summary')!r}")
+        dec = api.post(f"{BASE}/v1/approvals/{appr.get('id')}/decision",
+                       json={"decision": "approved", "nonce": appr.get("nonce")})
+        dm = poll_terminal(api, tm, timeout=60)
+        rm = dm.get("result") or {}
+        local_sha = git_out("rev-parse", branch_m, cwd=DEMO_REPO)
+        remote_sha = git_out("rev-parse", "--verify", "--quiet", f"refs/heads/{branch_m}", cwd=DEMO_ORIGIN)
+        types_m = [e["type"] for e in events(api, tm)]
+        check("M1b: approved -> completed, pushed: true, origin holds the branch commit (evidence)",
+              dec.status_code == 200 and dm.get("state") == "completed" and rm.get("pushed") is True
+              and rm.get("commit_created") is True and bool(local_sha) and remote_sha == local_sha
+              and (dm.get("last_approval") or {}).get("decision") == "approved",
+              f"decision={dec.status_code} state={dm.get('state')} pushed={rm.get('pushed')} "
+              f"local={local_sha[:12]} origin={remote_sha[:12]}")
+        check("M1c: events ordered awaiting_approval -> approval.decided -> completed",
+              "task.awaiting_approval" in types_m and "task.approval.decided" in types_m
+              and types_m.index("task.awaiting_approval") < types_m.index("task.approval.decided")
+              < types_m.index("task.completed"), " -> ".join(types_m))
+
+        print("14. Reject the push: the task still completes, nothing is pushed")
+        tr = submit_push_task("Add a note, commit it and push the branch.")
+        branch_r = f"ai/task-{tr}-a1"
+        poll_until(api, tr, {"awaiting_approval"} | TERMINAL, timeout=60)
+        appr_r = approval_for(tr)
+        dec_r = api.post(f"{BASE}/v1/approvals/{appr_r.get('id')}/decision",
+                         json={"decision": "rejected", "nonce": appr_r.get("nonce")})
+        dr = poll_terminal(api, tr, timeout=60)
+        rr = dr.get("result") or {}
+        remote_r = git_out("rev-parse", "--verify", "--quiet", f"refs/heads/{branch_r}", cwd=DEMO_ORIGIN)
+        check("M2: rejected -> completed, pushed: false, no branch in origin, note present",
+              dec_r.status_code == 200 and dr.get("state") == "completed" and rr.get("pushed") is False
+              and rr.get("commit_created") is True and remote_r == ""
+              and "push rejected by user" in (rr.get("error") or ""),
+              f"state={dr.get('state')} pushed={rr.get('pushed')} origin={remote_r!r} error={rr.get('error')!r}")
+
+        # --- N: intent step + inline assistant.query (Phase 5) ------------------
+        print("15. /v1/assistant/turns: a task is proposed (never created) or a question answered")
+        n_tasks_before = len(api.get(f"{BASE}/v1/tasks").json())
+        turn_task = api.post(f"{BASE}/v1/assistant/turns", json={
+            "client_request_id": str(uuid.uuid4()), "text": "run tests on demo", "source": "watch"}).json()
+        pt = turn_task.get("proposed_task") or {}
+        # The backend DB persists across runs, so earlier runs' projects named "demo" (same
+        # path_key, same worker) are still there; any of them is "the demo project".
+        demo_ids = {p["id"] for p in api.get(f"{BASE}/v1/projects").json() if p["display_name"] == "demo"}
+        check("N1: 'run tests on demo' -> proposed_task for the demo project, answer_text null",
+              turn_task.get("answer_text") is None and pt.get("project_name") == "demo"
+              and pt.get("project_id") in demo_ids and project_id in demo_ids
+              and pt.get("task_type") == "coding.request" and "run_tests" in (pt.get("requested_capabilities") or []),
+              f"proposed_task={pt}")
+        turn_answer = api.post(f"{BASE}/v1/assistant/turns", json={
+            "client_request_id": str(uuid.uuid4()), "text": "what is 2+2", "source": "phone"}).json()
+        n_tasks_after = len(api.get(f"{BASE}/v1/tasks").json())
+        check("N2: 'what is 2+2' -> answer_text, no task created by either turn",
+              bool(turn_answer.get("answer_text")) and turn_answer.get("proposed_task") is None
+              and n_tasks_after == n_tasks_before,
+              f"answer={turn_answer.get('answer_text')!r} tasks {n_tasks_before}->{n_tasks_after}")
+
+        print("16. assistant.query task is answered inline, never claimed")
+        tq = api.post(f"{BASE}/v1/tasks", json={
+            "client_request_id": str(uuid.uuid4()), "task_type": "assistant.query",
+            "instruction": "what is the capital of France"})
+        dq = get_detail(api, tq.json().get("id", ""))
+        rq = dq.get("result") or {}
+        types_q = [e["type"] for e in events(api, tq.json().get("id", ""))]
+        check("N3: assistant.query completed inline with a summary; no task.queued/claimed",
+              tq.status_code == 201 and dq.get("state") == "completed" and bool(rq.get("summary"))
+              and "task.answered" in types_q and "task.claimed" not in types_q and "task.queued" not in types_q,
+              f"state={dq.get('state')} events={' -> '.join(types_q)}")
 
         api.close()
         wapi.close()

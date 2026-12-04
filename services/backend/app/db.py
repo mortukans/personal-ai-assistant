@@ -102,6 +102,21 @@ class Message(SQLModel, table=True):
     meta: str | None = Field(default=None, sa_column_kwargs={"name": "metadata"})
 
 
+class AssistantTurn(SQLModel, table=True):
+    """One ``POST /v1/assistant/turns`` outcome, stored for idempotent replay (§13)."""
+
+    __tablename__ = "assistant_turns"
+    __table_args__ = (
+        UniqueConstraint("user_id", "client_request_id", name="ux_assistant_turns_idem"),
+    )
+    id: str = Field(primary_key=True)
+    user_id: str = Field(foreign_key="users.id", index=True)
+    client_request_id: str
+    conversation_id: str = Field(foreign_key="conversations.id")
+    body: str  # the AssistantTurn response JSON, returned verbatim on replay
+    created_at: str
+
+
 class Task(SQLModel, table=True):
     __tablename__ = "tasks"
     __table_args__ = (
@@ -125,6 +140,9 @@ class Task(SQLModel, table=True):
     next_seq: int = Field(default=0)
     # When the current attempt was claimed; the runtime backstop measures from it.
     claimed_at: str | None = None
+    # When the task last returned from awaiting_approval to running (Phase 5): the
+    # runtime backstop measures from here so approval wait never counts as runtime.
+    resumed_at: str | None = None
 
 
 class TaskEvent(SQLModel, table=True):
@@ -161,6 +179,7 @@ class Approval(SQLModel, table=True):
     decision: str | None = None  # 'approved' | 'rejected' | None
     decided_at: str | None = None
     decided_by: str | None = None  # device_id
+    created_at: str | None = None  # Phase 5: orders TaskDetail.last_approval
 
 
 class ResultIdempotency(SQLModel, table=True):
@@ -285,6 +304,13 @@ def _migrate(engine: Engine) -> None:
             )
         if "claimed_at" not in cols:
             conn.exec_driver_sql("ALTER TABLE tasks ADD COLUMN claimed_at TEXT")
+        if "resumed_at" not in cols:
+            conn.exec_driver_sql("ALTER TABLE tasks ADD COLUMN resumed_at TEXT")
+
+        # Phase 5: approvals carry a creation time (TaskDetail.last_approval ordering).
+        pcols = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(approvals)")}
+        if pcols and "created_at" not in pcols:
+            conn.exec_driver_sql("ALTER TABLE approvals ADD COLUMN created_at TEXT")
 
         # Phase 3: artifacts carry a client-facing name and a byte size.
         acols = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(artifacts)")}

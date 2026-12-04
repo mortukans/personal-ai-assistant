@@ -3,18 +3,27 @@
 Run loop: heartbeat (extends the lease while running) -> long-poll claim -> execute ->
 submit. The orchestrator owns git/worktree/tests and builds the machine-verified
 :class:`CodingResult`; the adapter's proposal is reconciled against real evidence.
+
+Approval loop (BUILD_SPEC §13): with ``git_push`` granted, an ``origin`` remote and a
+worker-identity commit on the attempt branch, the worker posts
+``task.awaiting_approval`` and polls ``TaskDetail.last_approval`` until the human
+decides. It pushes ONLY on an approval whose ``action_hash`` equals its own
+sha256 of ``"<task_id>|git push origin <branch>"``; a rejection or expiry skips the
+push and the task still completes (the commit is valid work). The wait never
+counts against the runtime cap.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import logging
 import os
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from worker.adapters import build_adapter
 from worker.adapters.base import CodingAgent
@@ -36,6 +45,7 @@ from worker.models import (
     TestResult,
     WorkerEvent,
 )
+from worker.security.allowlist import PUSH_REMOTE
 from worker.security.killswitch import KillSwitch
 from worker.security.secrets import scrub_secret_env
 from worker.spool import ResultSpool, resubmit_spooled
@@ -87,6 +97,29 @@ def _capabilities(names: list[str]) -> frozenset[Capability]:
 
 def _idempotency_key(task_id: str, attempt: int) -> str:
     return f"result-{task_id}-{attempt}"
+
+
+def push_action_summary(branch: str) -> str:
+    """The exact command shown to the approver: ``git push origin <branch>``."""
+    return f"git push {PUSH_REMOTE} {branch}"
+
+
+def push_action_hash(task_id: str, action_summary: str) -> str:
+    """sha256 hex of ``"<task_id>|<action_summary>"`` — the backend's ``Approval.action_hash``.
+
+    Mirrors ``app.policy.canonical_action`` + ``app.ids.action_hash`` (and the contract's
+    ``Approval.action_hash`` description), so the worker can verify independently that the
+    approval it sees binds to the very push it is about to run.
+    """
+    return hashlib.sha256(f"{task_id}|{action_summary}".encode()).hexdigest()
+
+
+# Outcomes of waiting for the approval decision (see JobExecutor._wait_for_push_decision).
+PUSH_APPROVED = "approved"
+PUSH_REJECTED = "rejected"
+PUSH_EXPIRED = "expired"
+PUSH_HASH_MISMATCH = "hash_mismatch"
+PUSH_STOPPED = "stopped"  # the task hit a stop state (or a local stop) while waiting
 
 
 def _join_notes(error: str | None, notes: list[str]) -> str | None:
@@ -148,6 +181,11 @@ class JobExecutor:
     cancel_poll_seconds: float = 2.0
     killswitch: KillSwitch | None = None
     spool: ResultSpool | None = None
+    # Approval loop (BUILD_SPEC §13): poll GET /v1/tasks/{id} every 2 s; give the
+    # decision ``expires_at`` + 5 s of grace; never wait longer than the fallback.
+    approval_poll_seconds: float = 2.0
+    approval_expiry_grace_seconds: float = 5.0
+    approval_fallback_wait_seconds: float = 900.0
     # Set by the run loop (e.g. heartbeat failures) to stop whatever job is running.
     _external_cancel_reason: str | None = None
 
@@ -210,11 +248,14 @@ class JobExecutor:
         explicit = None if self.settings.mock_mode == "auto" else self.settings.mock_mode
         return detect_mode(instruction, explicit=explicit)
 
-    async def execute(self, claimed: ClaimedTask) -> CodingResult:
+    async def execute(self, claimed: ClaimedTask) -> CodingResult | None:
         """Run one claimed task to a submitted, machine-verified result.
 
         Every failure path — including workspace/git preparation — ends in a
         ``POST …/result`` so the backend never waits on a job that died silently.
+        The one exception: a task that reached a stop state (failed/canceled/
+        expired) while waiting for a push approval is dropped without a result
+        (the backend already finalized it) and ``None`` is returned.
         """
         self._external_cancel_reason = None
         idem = _idempotency_key(claimed.id, claimed.attempt)
@@ -306,7 +347,12 @@ class JobExecutor:
             diff_artifact_id, upload_notes = await self._upload_artifacts(
                 claimed.id, workspace, diff, result
             )
-            result.error = _join_notes(result.error, [*notes, *upload_notes])
+            # git_push: ask the human, wait for the decision, push only on a match.
+            push_notes = await self._approval_gated_push(claimed, workspace, granted, result)
+            if push_notes is None:
+                log.warning("task %s stopped while awaiting push approval; result dropped", claimed.id)
+                return None
+            result.error = _join_notes(result.error, [*notes, *upload_notes, *push_notes])
             await self._emit_terminal(emit, result, diff_artifact_id)
             await self.submit_or_spool(claimed, result, idem)
             return result
@@ -362,6 +408,136 @@ class JobExecutor:
             log.warning("could not read HEAD of %s: %s", workspace.worktree_path, exc)
             result.commit_created = False
         return notes
+
+    async def _approval_gated_push(
+        self,
+        claimed: ClaimedTask,
+        workspace: Workspace,
+        granted: frozenset[Capability],
+        result: CodingResult,
+    ) -> list[str] | None:
+        """The git_push approval loop (BUILD_SPEC §13). Returns notes for ``error``.
+
+        Preconditions for even asking: ``git_push`` granted, the task completed,
+        a worker-identity commit on the attempt branch, and an ``origin`` remote.
+        Then: POST ``task.awaiting_approval`` → poll ``last_approval`` → push only
+        on ``approved`` with a matching ``action_hash`` and a ``decided_at``.
+        ``result.pushed`` is set from remote-ref evidence alone. Returns ``None``
+        when the task hit a stop state while waiting (caller drops the result).
+        """
+        if Capability.GIT_PUSH not in granted:
+            return []
+        if result.status is not ResultStatus.COMPLETED:
+            return [f"push skipped: task {result.status.value}, nothing to push"]
+        if not result.commit_created:
+            return ["push skipped: no commit to push"]
+        if not workspace.has_origin():
+            return [f"push skipped: no {PUSH_REMOTE!r} remote in the repo"]
+
+        branch = workspace.branch
+        summary = push_action_summary(branch)
+        expected_hash = push_action_hash(claimed.id, summary)
+        try:
+            commit = workspace.head()
+        except GitError as exc:
+            return [f"push skipped: could not read HEAD: {exc}"]
+        try:
+            await self.client.post_event(
+                claimed.id,
+                WorkerEvent(
+                    EventType.AWAITING_APPROVAL,
+                    {
+                        "capability": Capability.GIT_PUSH.value,
+                        "action_summary": summary,
+                        "risk_level": "git_write",
+                        "branch": branch,
+                        "commit": commit,
+                    },
+                ),
+            )
+        except BackendError as exc:
+            return [f"push skipped: approval could not be requested: {exc}"]
+
+        outcome = await self._wait_for_push_decision(claimed.id, expected_hash)
+        if outcome == PUSH_STOPPED:
+            return None
+        if outcome == PUSH_REJECTED:
+            return ["push rejected by user"]
+        if outcome == PUSH_EXPIRED:
+            return ["push approval expired"]
+        if outcome == PUSH_HASH_MISMATCH:
+            return ["push skipped: approval action_hash does not match this push"]
+
+        # Approved and bound to this exact push: run it, then look for evidence.
+        before = workspace.remote_branch_tip()
+        try:
+            workspace.push_branch(authorized=True)
+        except (GitError, WorkspaceError) as exc:
+            log.warning("push of %s failed: %s", branch, exc)
+            return [f"push approved but failed: {exc}"]
+        after = workspace.remote_branch_tip()
+        moved = after is not None and after != before
+        result.pushed = moved
+        if not moved:
+            return [f"push ran but refs/remotes/{PUSH_REMOTE}/{branch} did not move; pushed=false"]
+        if after != commit:
+            return [f"pushed, but the remote tip {after[:12]} is not the approved commit {commit[:12]}"]
+        return []
+
+    def _local_stop_reason(self) -> str | None:
+        if self.killswitch is not None and self.killswitch.engaged():
+            return "local kill switch engaged"
+        if self._external_cancel_reason is not None:
+            return self._external_cancel_reason
+        return None
+
+    async def _wait_for_push_decision(self, task_id: str, expected_hash: str) -> str:
+        """Poll ``GET /v1/tasks/{id}`` until the push decision is known.
+
+        * ``approved`` + matching hash + ``decided_at`` → PUSH_APPROVED
+        * ``approved`` with any other hash → PUSH_HASH_MISMATCH (never push)
+        * ``rejected`` → PUSH_REJECTED
+        * ``expires_at`` + grace passed (or the fallback wait) → PUSH_EXPIRED
+        * task state failed/canceled/expired, or a local stop → PUSH_STOPPED
+        This wait is outside the runtime cap by construction (it starts after the
+        adapter run returned).
+        """
+        loop = asyncio.get_running_loop()
+        fallback_deadline = loop.time() + max(self.approval_fallback_wait_seconds, 0.0)
+        while True:
+            await asyncio.sleep(self.approval_poll_seconds)
+            stop = self._local_stop_reason()
+            if stop is not None:
+                log.warning("task %s: stop while awaiting approval: %s", task_id, stop)
+                return PUSH_STOPPED
+            try:
+                detail = await self.client.get_task(task_id)
+            except BackendError as exc:
+                log.warning("task %s: approval poll failed: %s", task_id, exc)
+                detail = None
+            if detail is not None:
+                if detail.state in _STOP_STATES:
+                    return PUSH_STOPPED
+                approval = detail.last_approval
+                if approval is not None:
+                    if approval.decision == "approved":
+                        if approval.action_hash == expected_hash and approval.decided_at:
+                            return PUSH_APPROVED
+                        log.error(
+                            "task %s: approval %s is for another action (hash mismatch)",
+                            task_id, approval.id,
+                        )
+                        return PUSH_HASH_MISMATCH
+                    if approval.decision == "rejected":
+                        return PUSH_REJECTED
+                    expires = _parse_iso(approval.expires_at)
+                    if expires is not None:
+                        grace = timedelta(seconds=self.approval_expiry_grace_seconds)
+                        if _utcnow() >= expires + grace:
+                            return PUSH_EXPIRED
+            if loop.time() >= fallback_deadline:
+                log.warning("task %s: no approval decision within the fallback wait", task_id)
+                return PUSH_EXPIRED
 
     async def _upload_artifacts(
         self,

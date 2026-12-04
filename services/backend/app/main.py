@@ -28,6 +28,7 @@ from .logging_config import (
 )
 from .routers import (
     approvals,
+    assistant,
     audio,
     auth,
     conversations,
@@ -97,6 +98,7 @@ def create_app() -> FastAPI:
     app.include_router(workers.router)
     app.include_router(projects.router)
     app.include_router(conversations.router)
+    app.include_router(assistant.router)
     app.include_router(audio.router)
     app.include_router(tasks.router)
     app.include_router(approvals.router)

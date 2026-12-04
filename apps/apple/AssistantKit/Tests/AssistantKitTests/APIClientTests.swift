@@ -194,6 +194,60 @@ final class APIClientTests: XCTestCase {
         }
     }
 
+    func testAssistantTurnRequestShapeAndDecode() async throws {
+        let store = InMemoryTokenStore(TokenPair(deviceId: "d1", accessToken: "AT", refreshToken: "RT", expiresIn: 3600))
+        let stub = StubTransport()
+        let (client, _) = makeClient(store: store, transport: stub)
+        stub.enqueue(status: 200, json: #"{"turn_id":"turn-1","conversation_id":"c-9","answer_text":"[mock] hello","proposed_task":null,"provider":"mock","model":"mock-1"}"#)
+
+        let body = AssistantTurnRequest(clientRequestId: "req-7", text: "hello", conversationId: nil,
+                                        locale: "en-US", source: .watch)
+        let turn = try await client.assistantTurn(body)
+        XCTAssertEqual(turn.conversationId, "c-9")
+        XCTAssertEqual(turn.answerText, "[mock] hello")
+        XCTAssertNil(turn.proposedTask)
+
+        let req = try XCTUnwrap(stub.lastRequest)
+        XCTAssertEqual(req.httpMethod, "POST")
+        XCTAssertEqual(req.url?.path, "/v1/assistant/turns")
+        XCTAssertEqual(req.value(forHTTPHeaderField: "Authorization"), "Bearer AT")
+        XCTAssertEqual(req.value(forHTTPHeaderField: "Content-Type"), "application/json")
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(req.httpBody)) as? [String: Any])
+        XCTAssertEqual(json["client_request_id"] as? String, "req-7")
+        XCTAssertEqual(json["text"] as? String, "hello")
+        XCTAssertEqual(json["source"] as? String, "watch")
+        XCTAssertEqual(json["locale"] as? String, "en-US")
+        XCTAssertNil(json["conversation_id"])   // absent, so the server creates the conversation
+    }
+
+    func testAssistantTurnCarriesConversationIdFromPhone() async throws {
+        let store = InMemoryTokenStore(TokenPair(deviceId: "d1", accessToken: "AT", refreshToken: "RT", expiresIn: 3600))
+        let stub = StubTransport()
+        let (client, _) = makeClient(store: store, transport: stub)
+        stub.enqueue(status: 200, json: #"{"turn_id":"turn-2","conversation_id":"c-1","answer_text":null,"proposed_task":{"task_type":"coding.request","project_id":"p-1","project_name":"backend","instruction":"run tests","requested_capabilities":["read_repo","run_tests"],"max_runtime_seconds":1800,"requires_review":true,"reason":"r"},"provider":"mock","model":"m"}"#)
+        let turn = try await client.assistantTurn(AssistantTurnRequest(text: "run tests on backend",
+                                                                        conversationId: "c-1", source: .phone))
+        XCTAssertEqual(turn.proposedTask?.projectName, "backend")
+        let req = try XCTUnwrap(stub.lastRequest)
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(req.httpBody)) as? [String: Any])
+        XCTAssertEqual(json["conversation_id"] as? String, "c-1")
+        XCTAssertEqual(json["source"] as? String, "phone")
+    }
+
+    func testConversationsListRequest() async throws {
+        let store = InMemoryTokenStore(TokenPair(deviceId: "d1", accessToken: "AT", refreshToken: "RT", expiresIn: 3600))
+        let stub = StubTransport()
+        let (client, _) = makeClient(store: store, transport: stub)
+        stub.enqueue(status: 200, json: #"[{"id":"c-2","created_at":"2026-12-04T12:00:00Z","last_message_at":"2026-12-04T12:30:00Z"}]"#)
+        let list = try await client.conversations()
+        XCTAssertEqual(list.map(\.id), ["c-2"])
+        let req = try XCTUnwrap(stub.lastRequest)
+        XCTAssertEqual(req.httpMethod, "GET")
+        XCTAssertEqual(req.url?.path, "/v1/conversations")
+        XCTAssertEqual(req.value(forHTTPHeaderField: "Authorization"), "Bearer AT")
+        XCTAssertNil(req.httpBody)
+    }
+
     func testMultipartTranscriptionRequestShape() async throws {
         let store = InMemoryTokenStore(TokenPair(deviceId: "d1", accessToken: "AT", refreshToken: "RT", expiresIn: 3600))
         let stub = StubTransport()

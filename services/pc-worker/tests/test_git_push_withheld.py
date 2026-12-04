@@ -23,17 +23,39 @@ def _iso(dt: datetime) -> str:
 
 def test_allowlist_refuses_push_by_default() -> None:
     allow = GitAllowlist()
+    shape = ["-C", "/repo", "push", "origin", "HEAD:refs/heads/ai/task-x-a1"]
     with pytest.raises(GitCommandNotAllowed):
-        allow.validate(["-C", "/repo", "push", "origin", "ai/task-x"])
+        allow.validate(shape)
     # Authorized flag is required to permit it.
-    assert allow.validate(["-C", "/repo", "push", "origin", "ai/task-x"], authorized=True)
+    assert allow.validate(shape, authorized=True) == shape
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["-C", "/repo", "push", "origin", "ai/task-x"],  # bare branch, not HEAD:refs/heads/
+        ["-C", "/repo", "push", "upstream", "HEAD:refs/heads/ai/task-x"],  # other remote
+        ["-C", "/repo", "push", "--force", "origin", "HEAD:refs/heads/ai/task-x"],  # force
+        ["-C", "/repo", "push", "origin", "HEAD:refs/heads/ai/task-x", "--tags"],  # extras
+        ["-C", "/repo", "push", "origin", "HEAD:refs/heads/../main"],  # path tricks
+        ["-C", "/repo", "push", "origin", "HEAD:refs/heads/-x"],  # leading dash
+        ["-C", "/repo", "push", "origin", "+HEAD:refs/heads/ai/task-x"],  # forced refspec
+        ["-C", "/repo", "-c", "x=y", "push", "origin", "HEAD:refs/heads/ai/task-x"],  # -c
+        ["push", "origin", "HEAD:refs/heads/ai/task-x", "HEAD:refs/heads/other"],  # two refspecs
+    ],
+)
+def test_allowlist_push_accepts_exactly_one_shape(argv: list[str]) -> None:
+    """Even WITH authorization, only `-C <wt> push origin HEAD:refs/heads/<branch>` runs."""
+    with pytest.raises(GitCommandNotAllowed):
+        GitAllowlist().validate(argv, authorized=True)
 
 
 def test_gitops_push_requires_authorization(git_repo: RepoInfo) -> None:
     git = GitOps()
     # The allowlist itself refuses ``push`` unless explicitly authorized.
     with pytest.raises((GitError, GitCommandNotAllowed)):
-        git.push(str(git_repo.repo_path), "origin", "ai/task-x", authorized=False)
+        git.push_branch(str(git_repo.repo_path), "ai/task-x", authorized=False)
+    assert not hasattr(git, "push")  # the free-form push is gone (BUILD_SPEC §13)
 
 
 # -- approval freshness ------------------------------------------------------

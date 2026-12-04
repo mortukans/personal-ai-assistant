@@ -11,6 +11,7 @@ from sqlmodel import Session
 from ..audit import record_audit
 from ..db import Approval, Task, get_session
 from ..errors import forbidden, not_found
+from ..ids import iso
 from ..policy import decide_approval, list_approvals_for_owner
 from ..schemas import ApprovalDecision, ApprovalOut
 from ..security import DeviceContext, require_device
@@ -25,7 +26,7 @@ def approval_out(a: Approval) -> ApprovalOut:
         id=a.id, task_id=a.task_id, action_summary=a.action_summary,
         action_hash=a.action_hash, risk_level=a.risk_level,
         expires_at=a.expires_at, nonce=a.nonce,
-        decision=a.decision, decided_at=a.decided_at,
+        decision=a.decision, decided_at=a.decided_at, decided_by=a.decided_by,
     )
 
 
@@ -59,14 +60,15 @@ def decide(
     )
     session.add(approval)
 
-    # Reflect the decision into the task's lifecycle.
+    # Reflect the decision into the task's lifecycle (BUILD_SPEC §13): approved OR
+    # rejected returns the task to ``running`` — the worker reads ``last_approval``
+    # and either pushes or skips the push. A rejection is not a failure: the commit
+    # on the branch is still valid work. ``resumed_at`` restarts the runtime
+    # backstop so the approval wait never counts as runtime.
     if task.state == sm.AWAITING_APPROVAL:
-        if body.decision == "approved":
-            service.set_state(session, task, sm.RUNNING,
-                              event_type="task.approval.decided", payload={"decision": "approved"})
-        else:
-            service.set_state(session, task, sm.FAILED,
-                              event_type="task.approval.decided", payload={"decision": "rejected"})
+        task.resumed_at = iso()
+        service.set_state(session, task, sm.RUNNING,
+                          event_type="task.approval.decided", payload={"decision": body.decision})
     else:
         service.emit_event(session, task.id, "task.approval.decided", {"decision": body.decision})
 

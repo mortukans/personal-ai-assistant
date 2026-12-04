@@ -136,6 +136,9 @@ class TaskDetail(BaseModel):
     latest_sequence: int = 0
     branch: str | None = None
     pending_approval: Approval | None = None
+    # The most recently created approval, decided or not (BUILD_SPEC §13): the
+    # approval loop polls this for the decision on its own ``git push``.
+    last_approval: Approval | None = None
 
 
 class TestResult(BaseModel):

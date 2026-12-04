@@ -149,7 +149,20 @@ public final class APIClient: Sendable {
         return try await request(.POST, "/v1/approvals/\(id)/decision", body: body, decode: Approval.self)
     }
 
+    // MARK: - Assistant turns (the intent step, BUILD_SPEC §13)
+
+    /// `POST /v1/assistant/turns` — the server answers or proposes a task; it never enqueues one.
+    /// Idempotent on `client_request_id` (a replay returns the stored turn).
+    public func assistantTurn(_ body: AssistantTurnRequest) async throws -> AssistantTurn {
+        try await request(.POST, "/v1/assistant/turns", body: body, decode: AssistantTurn.self)
+    }
+
     // MARK: - Conversations / messages
+
+    /// `GET /v1/conversations` — the owner's conversations, newest first.
+    public func conversations() async throws -> [ConversationSummary] {
+        try await request(.GET, "/v1/conversations", decode: [ConversationSummary].self)
+    }
 
     public func createConversation() async throws -> Conversation {
         try await request(.POST, "/v1/conversations", decode: Conversation.self)

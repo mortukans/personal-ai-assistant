@@ -177,6 +177,7 @@ class ApprovalOut(BaseModel):
     nonce: str
     decision: str | None = None
     decided_at: str | None = None
+    decided_by: str | None = None
 
 
 ArtifactKind = Literal["diff", "log"]
@@ -199,6 +200,8 @@ class TaskDetail(TaskOut):
     granted_capabilities: list[str] = Field(default_factory=list)
     result: CodingResult | None = None
     pending_approval: ApprovalOut | None = None
+    # The most recently created approval, decided or not (the worker polls it; §13).
+    last_approval: ApprovalOut | None = None
     branch: str | None = None
     artifacts: list[ArtifactMeta] = Field(default_factory=list)
 
@@ -238,6 +241,7 @@ class ApprovalDecision(BaseModel):
 class ConversationOut(BaseModel):
     id: str
     created_at: str
+    last_message_at: str | None = None
 
 
 class MessageCreate(BaseModel):
@@ -262,6 +266,40 @@ class TranscriptionOut(BaseModel):
 class SpeechIn(BaseModel):
     text: str
     voice: str | None = None
+
+
+# ---- assistant turns (BUILD_SPEC §13) --------------------------------------
+
+class AssistantTurnRequest(BaseModel):
+    client_request_id: str
+    text: str = Field(min_length=1)
+    conversation_id: str | None = None
+    locale: str | None = None
+    source: Literal["watch", "phone"]
+
+
+class ProposedTask(BaseModel):
+    """What the client may turn into ``POST /v1/tasks`` after the human confirms."""
+
+    task_type: Literal["coding.request"] = "coding.request"
+    project_id: str
+    project_name: str
+    instruction: str
+    requested_capabilities: list[Capability] = Field(default_factory=list)
+    max_runtime_seconds: int = 1800
+    requires_review: bool = True
+    reason: str
+
+
+class AssistantTurn(BaseModel):
+    """Exactly one of ``answer_text`` / ``proposed_task`` is non-null."""
+
+    turn_id: str
+    conversation_id: str
+    answer_text: str | None = None
+    proposed_task: ProposedTask | None = None
+    provider: str
+    model: str
 
 
 # ---- integrations --------------------------------------------------------

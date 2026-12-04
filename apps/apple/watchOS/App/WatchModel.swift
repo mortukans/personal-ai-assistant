@@ -1,4 +1,5 @@
 import SwiftUI
+import WatchKit
 import AssistantKit
 
 /// Root state for the independent watch app. Authenticates + fetches directly from the backend.
@@ -23,12 +24,23 @@ final class WatchModel: ObservableObject {
     private let tokenStore: KeychainTokenStore
     let connectivity = WatchConnectivityManager()
     private var periodicRefresh: Task<Void, Never>?
+    /// Approval ids already shown to the user; a background refresh plays the approval haptic only
+    /// for ids not in this set (BUILD_SPEC §13 watch background refresh).
+    private var seenApprovalIds: Set<String> = []
 
     private static let refreshInterval: Duration = .seconds(10)
+    /// Preferred lead time for the next `WKApplicationRefreshBackgroundTask` (~15 min, §13).
+    private static let backgroundRefreshLead: TimeInterval = 15 * 60
 
     /// Push-to-talk view-model, bound to the live API (created lazily so it uses the real session).
     /// Reassigned by `setBackendURL`; the root view re-renders because `session` is published.
-    lazy var mic: WatchMicViewModel = WatchMicViewModel(api: session.api, voiceEnabled: true)
+    lazy var mic: WatchMicViewModel = makeMic(api: session.api)
+
+    private func makeMic(api: APIClient) -> WatchMicViewModel {
+        // A task created from a watch proposal is tracked in the Tasks list right away (§13).
+        WatchMicViewModel(api: api, voiceEnabled: true,
+                          onTaskCreated: { [weak self] in await self?.refresh() })
+    }
 
     init() {
         // The watch stores its OWN device-session tokens (independent app signs in on the watch).
@@ -63,8 +75,8 @@ final class WatchModel: ObservableObject {
         config = newConfig
         let newSession = AssistantSession(config: newConfig, tokenStore: tokenStore)
         session = newSession
-        mic = WatchMicViewModel(api: newSession.api, voiceEnabled: true)
-        recentTasks = []; pendingApprovals = []; banner = nil
+        mic = makeMic(api: newSession.api)
+        recentTasks = []; pendingApprovals = []; banner = nil; seenApprovalIds = []
         if authState == .paired { await refresh() }
     }
 
@@ -94,6 +106,8 @@ final class WatchModel: ObservableObject {
             } else {
                 self.pendingApprovals = self.pendingApprovals.filter { $0.isActionable() }
             }
+            // Foreground refreshes show the approvals on screen, so they count as seen.
+            self.seenApprovalIds.formUnion(self.pendingApprovals.map(\.id))
             self.isOnline = true
             self.banner = nil
         } catch APIError.offline {
@@ -104,10 +118,26 @@ final class WatchModel: ObservableObject {
         }
     }
 
-    /// Background refresh entry (silent push / scheduled). Always re-fetches authoritative state.
+    /// Background refresh entry (`WKApplicationRefreshBackgroundTask` via `WatchDelegate`, or a
+    /// silent push). Always re-fetches authoritative state (tasks + pending approvals), plays the
+    /// approval haptic when an approval id not seen before appears, and schedules the next refresh.
     func backgroundRefresh() async {
+        defer { scheduleBackgroundRefresh() }
         guard authState == .paired else { return }
-        await refresh()
+        let known = seenApprovalIds
+        await refresh()                       // marks the fetched ids as seen
+        let fresh = pendingApprovals.filter { !known.contains($0.id) }
+        if !fresh.isEmpty { Haptics.play(.approvalNeeded) }
+    }
+
+    /// Ask watchOS for a background refresh ~15 min out (BUILD_SPEC §13). Called when the scene
+    /// goes inactive/background and again after each background refresh. The system treats the
+    /// date as a preference and budgets refreshes; a scheduling error is non-fatal.
+    func scheduleBackgroundRefresh() {
+        let preferred = Date().addingTimeInterval(WatchModel.backgroundRefreshLead)
+        WKApplication.shared().scheduleBackgroundRefresh(withPreferredDate: preferred, userInfo: nil) { _ in
+            // Best effort: nothing to do on failure beyond trying again at the next scene change.
+        }
     }
 
     /// Foreground polling (BUILD_SPEC §10: clients refresh while visible). Called from the scene

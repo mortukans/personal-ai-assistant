@@ -19,6 +19,7 @@ tags:
   - name: tasks
   - name: approvals
   - name: conversations
+  - name: assistant
   - name: audio
   - name: projects
   - name: integrations
@@ -177,6 +178,11 @@ paths:
       description: >
         project_id and worker_id, when given, must belong to the caller (403 otherwise). The same
         client_request_id returns the existing task (200); a different payload under a reused id is 409.
+        task_type=assistant.query is answered inline by the chat provider (BUILD_SPEC §13): the task is
+        created and immediately finalized completed with result {status: completed, summary: <answer>,
+        files_changed: [], test_results: [], review_required: false, artifacts: []} and a task.answered
+        event; it is never queued or claimed (the response already shows state=completed). The watch
+        and phone use POST /v1/assistant/turns instead; this stays for compatibility.
       requestBody:
         required: true
         content: { application/json: { schema: { $ref: "#/components/schemas/TaskCreate" } } }
@@ -271,6 +277,13 @@ paths:
   /v1/approvals/{id}/decision:
     post:
       tags: [approvals]
+      summary: Decide an approval (single-use nonce, stale-hash and expiry checks)
+      description: >
+        Approved OR rejected returns a task in awaiting_approval to running with a
+        task.approval.decided {decision} event (BUILD_SPEC §13): the worker reads
+        TaskDetail.last_approval and pushes only on approved with a matching action_hash;
+        on rejected it skips the push and still completes the task (the commit is valid work).
+        A decision on a task in any other state only records the event.
       parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
       requestBody: { required: true, content: { application/json: { schema: { type: object, required: [decision, nonce], properties: { decision: { type: string, enum: [approved, rejected] }, nonce: { type: string } } } } } }
       responses:
@@ -278,6 +291,10 @@ paths:
         "409": { description: Stale/expired/replayed approval, $ref: "#/components/responses/Conflict" }
 
   /v1/conversations:
+    get:
+      tags: [conversations]
+      summary: The owner's conversations, newest first (by last message, else creation)
+      responses: { "200": { description: OK, content: { application/json: { schema: { type: array, items: { $ref: "#/components/schemas/Conversation" } } } } } }
     post:
       tags: [conversations]
       responses: { "201": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/Conversation" } } } } }
@@ -291,6 +308,31 @@ paths:
       parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
       requestBody: { required: true, content: { application/json: { schema: { type: object, required: [content], properties: { content: { type: string } } } } } }
       responses: { "201": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/Message" } } } } }
+
+  /v1/assistant/turns:
+    post:
+      tags: [assistant]
+      summary: The intent step — answer the message, or propose a task for the human to confirm
+      description: >
+        Device auth. Never creates a task (BUILD_SPEC §13). The chat provider decides from a structured
+        prompt listing the owner's projects; a task is proposed only when the text names one of the
+        owner's projects (case-insensitive) and asks for work on it. Unparseable provider output becomes
+        answer_text. The user text (and an answer) are stored as messages in conversation_id, which is
+        created when absent (404 unknown / 403 not yours). Idempotent on (owner, client_request_id):
+        a repeat returns the same turn (same turn_id and body). With the mock provider the decision is
+        deterministic: a project name plus a work verb (run tests|test|fix|implement|add|change|refactor|
+        update|build) proposes a task with [read_repo, edit_branch, run_tests] (build adds run_build);
+        anything else answers "[mock] <text>". The client turns proposed_task into POST /v1/tasks with
+        its own client_request_id after the human confirms.
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/AssistantTurnRequest" } } }
+      responses:
+        "200": { description: The turn (also on an idempotent repeat), content: { application/json: { schema: { $ref: "#/components/schemas/AssistantTurn" } } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/Validation" }
 
   /v1/audio/transcriptions:
     post:
@@ -437,8 +479,10 @@ components:
         - type: object
           properties:
             latest_sequence: { type: integer }
+            granted_capabilities: { type: array, items: { $ref: "#/components/schemas/Capability" } }
             result: { $ref: "#/components/schemas/CodingResult" }
-            pending_approval: { $ref: "#/components/schemas/Approval" }
+            pending_approval: { $ref: "#/components/schemas/Approval", description: "The undecided, unexpired approval if any (null once decided)." }
+            last_approval: { $ref: "#/components/schemas/Approval", description: "The most recently created approval of the task, decided or not (BUILD_SPEC §13). The worker polls this for the decision on its git push; it pushes only when decision=approved, decided_at is set and action_hash equals its own sha256 of '<task_id>|<action_summary>'." }
             branch: { type: string, nullable: true }
             artifacts: { type: array, items: { $ref: "#/components/schemas/ArtifactMeta" }, description: "Metadata for the task's uploaded artifacts (diff, logs)." }
     ClaimedTask:
@@ -459,7 +503,7 @@ components:
         event_id: { type: string }
         task_id: { type: string }
         sequence: { type: integer }
-        type: { type: string }
+        type: { type: string, enum: [task.created, task.validated, task.queued, task.claimed, task.started, task.progress, task.analyzing, task.modifying, task.test_run.completed, task.awaiting_approval, task.approval.decided, task.diff.ready, task.answered, task.completed, task.failed, task.canceled, task.expired], description: "See contracts/events/event-envelope.schema.json. task.answered = an assistant.query answered inline (payload {provider, model}); task.awaiting_approval payload {capability, action_summary, risk_level, branch, commit}; task.approval.decided payload {decision}." }
         occurred_at: { type: string, format: date-time }
         payload: { type: object, additionalProperties: true }
         visibility: { type: string, enum: [owner], default: owner }
@@ -482,8 +526,8 @@ components:
         review_required: { type: boolean }
         artifacts: { type: array, items: { type: string }, description: "Artifact ids returned by POST /v1/tasks/{id}/artifacts (the diff first, then logs). Never placeholders." }
         commit_created: { type: boolean, description: "True only if the worker committed on the per-attempt branch (requires the git_commit capability)." }
-        pushed: { type: boolean }
-        error: { type: string, nullable: true }
+        pushed: { type: boolean, description: "Evidence-only: true iff refs/remotes/origin/<branch> moved after the worker's approved push (git push origin HEAD:refs/heads/<branch>)." }
+        error: { type: string, nullable: true, description: "Failure reason and/or notes, e.g. 'push rejected by user', 'push approval expired', 'push skipped: no commit to push'." }
     ArtifactMeta:
       type: object
       required: [id, task_id, kind, name, size, created_at]
@@ -500,16 +544,53 @@ components:
       properties:
         id: { type: string }
         task_id: { type: string }
-        action_summary: { type: string }
-        action_hash: { type: string }
+        action_summary: { type: string, description: "The exact command shown verbatim to the approver, e.g. 'git push origin ai/task-<id>-a1'." }
+        action_hash: { type: string, description: "sha256 hex of '<task_id>|<action_summary>' (UTF-8). The worker recomputes it and pushes only on a match (APR-01)." }
         risk_level: { $ref: "#/components/schemas/RiskClass" }
         expires_at: { type: string, format: date-time }
         nonce: { type: string }
         decision: { type: string, enum: [approved, rejected], nullable: true }
         decided_at: { type: string, format: date-time, nullable: true }
+        decided_by: { type: string, nullable: true, description: "device_id that decided" }
     Conversation:
       type: object
-      properties: { id: { type: string }, created_at: { type: string, format: date-time } }
+      required: [id, created_at]
+      properties:
+        id: { type: string }
+        created_at: { type: string, format: date-time }
+        last_message_at: { type: string, format: date-time, nullable: true }
+    AssistantTurnRequest:
+      type: object
+      required: [client_request_id, text, source]
+      properties:
+        client_request_id: { type: string, format: uuid, description: "Idempotency key per owner." }
+        text: { type: string, minLength: 1 }
+        conversation_id: { type: string, nullable: true, description: "Created when absent." }
+        locale: { type: string, nullable: true }
+        source: { type: string, enum: [watch, phone] }
+    ProposedTask:
+      type: object
+      required: [task_type, project_id, project_name, instruction, requested_capabilities, max_runtime_seconds, requires_review, reason]
+      properties:
+        task_type: { type: string, enum: [coding.request] }
+        project_id: { type: string }
+        project_name: { type: string }
+        instruction: { type: string }
+        requested_capabilities: { type: array, items: { $ref: "#/components/schemas/Capability" } }
+        max_runtime_seconds: { type: integer, default: 1800 }
+        requires_review: { type: boolean, default: true }
+        reason: { type: string }
+    AssistantTurn:
+      type: object
+      description: "Exactly one of answer_text / proposed_task is non-null (contracts/schemas/assistant-turn.schema.json)."
+      required: [turn_id, conversation_id, answer_text, proposed_task, provider, model]
+      properties:
+        turn_id: { type: string }
+        conversation_id: { type: string }
+        answer_text: { type: string, nullable: true }
+        proposed_task: { $ref: "#/components/schemas/ProposedTask", nullable: true }
+        provider: { type: string }
+        model: { type: string }
     Message:
       type: object
       properties:

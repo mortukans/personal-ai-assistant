@@ -2,8 +2,9 @@
 
 Every git call goes through :class:`~worker.security.allowlist.GitAllowlist`; args are
 a validated list and ``shell=True`` is never used. ``push`` is reachable only via
-:meth:`GitOps.push`, which requires an explicit ``authorized=True`` that the
-orchestrator sets only when a fresh approval was granted (BUILD_SPEC §7, CODE-03).
+:meth:`GitOps.push_branch`, which requires an explicit ``authorized=True`` that the
+orchestrator sets only when a matching approval was decided (BUILD_SPEC §7/§13,
+CODE-03), and which runs exactly ``git push origin HEAD:refs/heads/<branch>``.
 """
 
 from __future__ import annotations
@@ -11,7 +12,7 @@ from __future__ import annotations
 import subprocess
 from dataclasses import dataclass
 
-from worker.security.allowlist import GitAllowlist
+from worker.security.allowlist import PUSH_REMOTE, GitAllowlist, push_argv
 
 
 class GitError(RuntimeError):
@@ -114,6 +115,17 @@ class GitOps:
     def snapshot_refs(self, worktree: str, repo: str) -> RefSnapshot:
         return RefSnapshot(head=self.rev_parse_head(worktree), remote_refs=self.remote_refs(repo))
 
+    def remote_url(self, repo: str, remote: str = PUSH_REMOTE) -> str | None:
+        """The configured URL of ``remote`` or None when the repo has no such remote."""
+        try:
+            out = self._run(["-C", repo, "config", "--get", f"remote.{remote}.url"])
+        except GitError:
+            return None
+        return out.strip() or None
+
+    def has_remote(self, repo: str, remote: str = PUSH_REMOTE) -> bool:
+        return self.remote_url(repo, remote) is not None
+
     # -- worktree lifecycle --------------------------------------------------
 
     def add_worktree(self, repo: str, worktree_path: str, branch: str, base: str = "HEAD") -> None:
@@ -205,9 +217,12 @@ class GitOps:
         )
         return self.rev_parse_head(worktree)
 
-    def push(self, worktree: str, remote: str, branch: str, *, authorized: bool) -> None:
-        """Push — ONLY when a fresh approval authorized it.
+    def push_branch(self, worktree: str, branch: str, *, authorized: bool) -> None:
+        """``git push origin HEAD:refs/heads/<branch>`` from the worktree (BUILD_SPEC §13).
 
-        Without ``authorized=True`` the git allowlist itself refuses ``push``.
+        ONLY when a matching approval authorized it: without ``authorized=True`` the
+        git allowlist itself refuses ``push``, and with it only this exact shape is
+        accepted. ``git push`` also updates ``refs/remotes/origin/<branch>``, which
+        is the evidence the orchestrator requires before reporting ``pushed``.
         """
-        self._run(["-C", worktree, "push", remote, branch], authorized=authorized)
+        self._run(push_argv(worktree, branch), authorized=authorized)

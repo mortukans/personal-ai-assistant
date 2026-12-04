@@ -38,9 +38,13 @@ def test_git_allowlist_permits_read_ops() -> None:
 
 def test_git_allowlist_blocks_push_without_authorization() -> None:
     allow = GitAllowlist()
+    shape = ["-C", "/repo", "push", "origin", "HEAD:refs/heads/ai/task-x-a1"]
     with pytest.raises(GitCommandNotAllowed):
-        allow.validate(["-C", "/repo", "push", "origin", "main"])
-    assert allow.validate(["-C", "/repo", "push", "origin", "main"], authorized=True)
+        allow.validate(shape)
+    assert allow.validate(shape, authorized=True) == shape
+    # Authorization unlocks exactly that shape and nothing else (BUILD_SPEC §13).
+    with pytest.raises(GitCommandNotAllowed):
+        allow.validate(["-C", "/repo", "push", "origin", "main"], authorized=True)
 
 
 def test_git_allowlist_blocks_unknown_subcommand() -> None:

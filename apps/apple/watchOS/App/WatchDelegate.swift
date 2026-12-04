@@ -4,6 +4,11 @@ import AssistantKit
 /// Handles watch background refresh tasks. On watchOS there is no BGTaskScheduler; long-running
 /// networking is via a background URLSession whose completion is delivered through
 /// WKURLSessionRefreshBackgroundTask (RESEARCH_FACTS). We always re-fetch authoritative state.
+///
+/// This delegate is the ONE path for `WKApplicationRefreshBackgroundTask` (scheduled by
+/// `WatchModel.scheduleBackgroundRefresh` when the scene leaves the foreground and again at the end
+/// of each `backgroundRefresh()`); the SwiftUI `.backgroundTask(.appRefresh(_:))` modifier is
+/// deliberately not used (see `WatchApp`).
 final class WatchDelegate: NSObject, WKApplicationDelegate {
     // `model` is a @MainActor type (Sendable); set from the SwiftUI layer on the main actor.
     weak var model: WatchModel?
@@ -17,7 +22,7 @@ final class WatchDelegate: NSObject, WKApplicationDelegate {
                 case let refresh as WKApplicationRefreshBackgroundTask:
                     let model = self.model
                     Task { @MainActor in
-                        await model?.backgroundRefresh()
+                        await model?.backgroundRefresh()   // also schedules the next refresh
                         refresh.setTaskCompletedWithSnapshot(false)
                     }
 

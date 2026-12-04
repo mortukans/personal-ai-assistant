@@ -10,7 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
@@ -44,6 +44,10 @@ class FakeBackend:
         self.artifact_uploads: list[tuple[str, str, str]] = []  # (task_id, kind, name) seen
         self.fail_artifact_times: int = 0  # force N transient 503s on artifact upload
         self.fail_artifacts: bool = False  # every artifact upload returns 503
+        # Approval loop (BUILD_SPEC §13): a task.awaiting_approval event creates the
+        # approval (hash = sha256("<task_id>|<action_summary>")) and parks the task.
+        self.approval_ttl_seconds: float = 300.0
+        self.approvals: dict[str, dict[str, Any]] = {}  # approval id -> approval
 
     # -- driving helpers -----------------------------------------------------
 
@@ -78,6 +82,25 @@ class FakeBackend:
 
     def set_state(self, task_id: str, state: str) -> None:
         self.tasks[task_id]["state"] = state
+
+    def last_approval(self, task_id: str) -> dict[str, Any] | None:
+        return self.tasks[task_id].get("last_approval")
+
+    def decide(self, task_id: str, decision: str, *, device_id: str = "d-test") -> dict[str, Any]:
+        """Record the human's decision; either way the task returns to ``running`` (§13)."""
+        approval = self.tasks[task_id]["last_approval"]
+        assert approval is not None, "no approval to decide"
+        approval["decision"] = decision
+        approval["decided_at"] = _now()
+        approval["decided_by"] = device_id
+        self.tasks[task_id]["state"] = "running"
+        self._seq[task_id] = self._seq.get(task_id, 0) + 1
+        self.events.setdefault(task_id, []).append({
+            "event_id": f"e-{uuid.uuid4().hex[:8]}", "task_id": task_id,
+            "sequence": self._seq[task_id], "type": "task.approval.decided",
+            "occurred_at": _now(), "payload": {"decision": decision}, "visibility": "owner",
+        })
+        return approval
 
     def event_types(self, task_id: str) -> list[str]:
         return [e["type"] for e in self.events.get(task_id, [])]
@@ -145,6 +168,8 @@ class FakeBackend:
                 "visibility": "owner",
             }
             self.events.setdefault(task_id, []).append(event)
+            if body["type"] == "task.awaiting_approval" and task_id in self.tasks:
+                self._create_approval(task_id, body.get("payload", {}))
             return httpx.Response(201, json=event)
 
         if method == "POST" and path.endswith("/artifacts"):
@@ -224,6 +249,28 @@ class FakeBackend:
         self.artifacts.setdefault(task_id, []).append(meta)
         return httpx.Response(201, json=self._meta(meta))
 
+    def _create_approval(self, task_id: str, payload: dict[str, Any]) -> None:
+        summary = payload.get("action_summary") or f"High-risk action on task {task_id}"
+        expires = datetime.now(UTC) + timedelta(seconds=self.approval_ttl_seconds)
+        approval = {
+            "id": f"a-{uuid.uuid4().hex[:8]}",
+            "task_id": task_id,
+            "action_summary": summary,
+            "action_hash": hashlib.sha256(f"{task_id}|{summary}".encode()).hexdigest(),
+            "risk_level": payload.get("risk_level") or "git_write",
+            "expires_at": expires.isoformat().replace("+00:00", "Z"),
+            "nonce": uuid.uuid4().hex,
+            "decision": None,
+            "decided_at": None,
+            "decided_by": None,
+        }
+        self.approvals[approval["id"]] = approval
+        task = self.tasks[task_id]
+        task["last_approval"] = approval
+        task["pending_approval"] = approval
+        if task["state"] in {"claimed", "running"}:
+            task["state"] = "awaiting_approval"
+
     # -- serializers ---------------------------------------------------------
 
     @staticmethod
@@ -232,16 +279,20 @@ class FakeBackend:
 
     def _claimed(self, task_id: str) -> dict[str, Any]:
         t = self.tasks[task_id]
-        return {k: v for k, v in t.items() if k != "pending_approval"}
+        return {k: v for k, v in t.items() if k not in {"pending_approval", "last_approval"}}
 
     def _detail(self, task_id: str) -> dict[str, Any]:
         t = self.tasks[task_id]
+        pending = t.get("pending_approval")
+        if pending is not None and pending.get("decision") is not None:
+            pending = None  # decided approvals leave pending_approval (real backend behaviour)
         return {
             "id": t["id"],
             "state": t["state"],
             "latest_sequence": self._seq.get(task_id, 0),
             "branch": None,
-            "pending_approval": t.get("pending_approval"),
+            "pending_approval": pending,
+            "last_approval": t.get("last_approval"),
             "artifacts": [self._meta(m) for m in self.artifacts.get(task_id, [])],
         }
 

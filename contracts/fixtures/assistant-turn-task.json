@@ -1,0 +1,17 @@
+{
+  "turn_id": "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d",
+  "conversation_id": "c0ffee00-1111-4222-8333-444455556666",
+  "answer_text": null,
+  "proposed_task": {
+    "task_type": "coding.request",
+    "project_id": "p-7f3a1c2b",
+    "project_name": "Demo repo",
+    "instruction": "run tests on demo repo",
+    "requested_capabilities": ["read_repo", "edit_branch", "run_tests"],
+    "max_runtime_seconds": 1800,
+    "requires_review": true,
+    "reason": "names project 'Demo repo' and asks for work on it"
+  },
+  "provider": "mock",
+  "model": "claude-opus-5-5"
+}

@@ -37,6 +37,7 @@ class RepoInfo:
     root: Path
     repo_path: Path
     path_key: str = PATH_KEY
+    origin_path: Path | None = None  # the bare ``origin`` (git_repo_with_origin)
 
 
 @pytest.fixture
@@ -61,6 +62,25 @@ def git_repo(tmp_path: Path) -> RepoInfo:
     _git(repo, "add", "-A")
     _git(repo, "commit", "-q", "-m", "initial")
     return RepoInfo(root=root, repo_path=repo)
+
+
+@pytest.fixture
+def git_repo_with_origin(git_repo: RepoInfo, tmp_path: Path) -> RepoInfo:
+    """The temp repo plus a bare ``origin`` remote (the only push target, BUILD_SPEC §13)."""
+    bare = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True, capture_output=True)
+    _git(git_repo.repo_path, "remote", "add", "origin", str(bare))
+    git_repo.origin_path = bare
+    return git_repo
+
+
+def remote_branch_sha(bare: Path, branch: str) -> str | None:
+    """``refs/heads/<branch>`` in the bare origin, or None when it does not exist."""
+    proc = subprocess.run(
+        ["git", "-C", str(bare), "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"],
+        capture_output=True, text=True,
+    )
+    return proc.stdout.strip() or None if proc.returncode == 0 else None
 
 
 def build_settings(repo: RepoInfo, commands: dict[str, list[str]] | None = None) -> Settings:
