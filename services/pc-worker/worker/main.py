@@ -758,7 +758,13 @@ class Worker:
                     self._first_heartbeat.set()
                     return
                 self.heartbeat_failures += 1
-                log.warning("heartbeat failed (%d/%d): %s", self.heartbeat_failures, limit, exc)
+                if self.heartbeat_failures <= limit:
+                    log.warning("heartbeat failed (%d/%d): %s", self.heartbeat_failures, limit, exc)
+                else:
+                    log.warning(
+                        "backend unreachable: %d consecutive heartbeat failures (%s)",
+                        self.heartbeat_failures, exc,
+                    )
                 if self.heartbeat_failures == limit:
                     # The lease is as good as lost: the backend will recover and
                     # re-queue the task, so stop working on it to avoid a split brain.

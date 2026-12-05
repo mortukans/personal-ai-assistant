@@ -62,7 +62,7 @@ A four-way independent review found ~45 issues, a dozen of which block any real 
 ```powershell
 # Backend
 cd services/backend; python -m venv .venv; .\.venv\Scripts\Activate.ps1
-pip install -e ".[dev]"; uvicorn app.main:app --port 8077
+pip install -e ".[dev]"; python -m app --port 8077   # python -m app, not bare uvicorn (Windows accept bug)
 # Worker (new terminal) — mock adapter, no keys needed
 cd services/pc-worker; python -m venv .venv; .\.venv\Scripts\Activate.ps1
 pip install -e ".[dev]"; python -m worker.main
