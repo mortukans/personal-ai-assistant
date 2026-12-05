@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Register the backend (python -m uvicorn app.main:app) as a Windows Scheduled Task that
+    Register the backend (python -m app) as a Windows Scheduled Task that
     starts at logon of the current user and restarts on failure (BUILD_SPEC §14).
 
 .DESCRIPTION
@@ -68,7 +68,7 @@ $logDir = Join-Path $serviceDir "var\logs"
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
 $logFile = Join-Path $logDir "backend.log"
 
-$uvicorn = "-m uvicorn app.main:app --host $BindHost --port $Port --log-level info"
+$uvicorn = "-m app --host $BindHost --port $Port --log-level info"
 # cmd.exe /s strips the outer quotes and runs the rest verbatim, so paths with spaces work.
 $argument = '/d /s /c ""' + $PythonPath + '" ' + $uvicorn + ' >> "' + $logFile + '" 2>&1"'
 $action = New-ScheduledTaskAction -Execute $env:ComSpec -Argument $argument -WorkingDirectory $serviceDir

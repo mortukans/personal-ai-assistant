@@ -14,7 +14,9 @@ tailscale serve --bg 8077
 ```
 
 That terminates TLS with a publicly trusted certificate for `https://<pc-name>.<tailnet>.ts.net`
-and forwards to the backend on `localhost:8077`. (Alternative: `tailscale cert` and run uvicorn
+and forwards to the backend on `localhost:8077`. Start the backend with `python -m app --host 0.0.0.0 --port 8077`
+(from `services/backend`; the launcher picks the Windows-safe event loop — bare `uvicorn` stops accepting
+connections on Windows after a client drops mid-connect). (Alternative: `tailscale cert` and run uvicorn
 with `--ssl-certfile/--ssl-keyfile`.) Verify from any tailnet device: `https://<pc-name>.<tailnet>.ts.net/health`.
 
 Keep `ENABLE_DEV_ROUTES=false` (the default). The dev bootstrap route must never be exposed on a
@@ -46,7 +48,7 @@ iPhone → **Connections → Pair a PC** → it shows a challenge. On the PC:
 
 ```powershell
 cd services/pc-worker
-python -m worker.pair <challenge> --backend https://<pc-name>.<tailnet>.ts.net --write-env .env
+python -m worker.pair <challenge> --backend https://<pc-name>.<tailnet>.ts.net --write-env .env   # same PC as the backend: use http://127.0.0.1:8077
 python -m worker.main
 ```
 

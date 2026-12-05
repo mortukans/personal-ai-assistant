@@ -26,7 +26,7 @@ copy .env.example .env                                   # cp on macOS/Linux
 ## Run
 
 ```powershell
-uvicorn app.main:app --reload --port 8077
+python -m app --reload --port 8077
 ```
 
 - Health:   http://localhost:8077/health
@@ -61,7 +61,7 @@ It is idempotent on `subject="dev"` — one user, one `dev-iphone` device, one
 revoked and the worker token rotated):
 
 ```powershell
-$env:ENABLE_DEV_ROUTES = "true"; uvicorn app.main:app --port 8077
+$env:ENABLE_DEV_ROUTES = "true"; python -m app --port 8077
 curl -X POST http://localhost:8077/v1/auth/dev/bootstrap
 ```
 
