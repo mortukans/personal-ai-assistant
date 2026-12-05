@@ -7,15 +7,25 @@ import AssistantKit
 ///
 /// VOICE-01: callers must consult `VoiceFallbackPolicy` with `currentPermission()` and render text
 /// entry when the mic is denied/unavailable — this recorder never silently no-ops.
+///
+/// Auto-stop (BUILD_SPEC §13): when the cap ends the recording on its own, `onAutoStop` fires with
+/// the clip's URL (or nil if the recorder failed) so the view-model continues to transcription
+/// exactly as after a manual stop. `stop()`/`cancel()` set `stopRequested` first, so the delegate
+/// callback they trigger is classified `.manual` by `RecorderStopReason` and NOT reported again.
 @MainActor
 final class AudioRecorder: NSObject, ObservableObject {
     @Published private(set) var isRecording = false
     @Published private(set) var level: Float = 0        // 0...1 normalized, for the waveform
     @Published private(set) var elapsed: TimeInterval = 0
 
+    /// Fired on the main actor when the recording ended without `stop()`/`cancel()`. The URL is the
+    /// intact clip to transcribe; nil means the recorder failed (the view-model shows an error).
+    var onAutoStop: (@MainActor (URL?) -> Void)?
+
     private var recorder: AVAudioRecorder?
     private var meterTimer: Timer?
     private var fileURL: URL?
+    private var stopRequested = false
     let maxDuration: TimeInterval
 
     init(maxDuration: TimeInterval = 30) { self.maxDuration = maxDuration }
@@ -57,25 +67,51 @@ final class AudioRecorder: NSObject, ObservableObject {
         r.record(forDuration: maxDuration)      // hard cap so a stuck recorder can't run forever
         self.recorder = r
         self.fileURL = url
+        self.stopRequested = false
         self.isRecording = true
         self.elapsed = 0
         startMetering()
     }
 
-    /// Stops and returns the recorded file URL (for upload), or nil if nothing was captured.
+    /// Stops and returns the recorded file URL (for upload), or nil if nothing is pending (never
+    /// started, or already handed over by `onAutoStop`). The caller owns the file afterwards.
     @discardableResult
     func stop() -> URL? {
+        stopRequested = true
         recorder?.stop()
-        meterTimer?.invalidate(); meterTimer = nil
-        isRecording = false
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-        return fileURL
+        recorder = nil
+        teardown()
+        let url = fileURL
+        fileURL = nil
+        return url
     }
 
     func cancel() {
-        _ = stop()
-        if let fileURL { try? FileManager.default.removeItem(at: fileURL) }
+        if let url = stop() { try? FileManager.default.removeItem(at: url) }
+    }
+
+    private func teardown() {
+        meterTimer?.invalidate(); meterTimer = nil
+        isRecording = false
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    }
+
+    /// The delegate said the recording finished and the app did not ask for it: the cap (or a
+    /// failure) ended it. Hand the clip over exactly as `stop()` would have.
+    private func finishedWithoutStopRequest(successfully flag: Bool) {
+        let reason = RecorderStopReason.classify(didFinishSuccessfully: flag, stopRequestedByApp: stopRequested)
+        guard reason.isAutoStop else { return }     // stop()/cancel() already handled this finish
+        stopRequested = true                        // a later stop() must not report it again
+        recorder = nil
+        teardown()
+        let url = fileURL
         fileURL = nil
+        if reason == .failed, let url {
+            try? FileManager.default.removeItem(at: url)
+            onAutoStop?(nil)
+        } else {
+            onAutoStop?(url)
+        }
     }
 
     private func startMetering() {
@@ -96,8 +132,13 @@ final class AudioRecorder: NSObject, ObservableObject {
 extension AudioRecorder: AVAudioRecorderDelegate {
     nonisolated func audioRecorderDidFinishRecording(_ recorder: AVAudioRecorder, successfully flag: Bool) {
         Task { @MainActor in
-            self.isRecording = false
-            self.meterTimer?.invalidate(); self.meterTimer = nil
+            self.finishedWithoutStopRequest(successfully: flag)
+        }
+    }
+
+    nonisolated func audioRecorderEncodeErrorDidOccur(_ recorder: AVAudioRecorder, error: (any Error)?) {
+        Task { @MainActor in
+            self.finishedWithoutStopRequest(successfully: false)
         }
     }
 }

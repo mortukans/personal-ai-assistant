@@ -23,6 +23,17 @@ async def test_next_task_204_returns_none() -> None:
 
 
 @pytest.mark.asyncio
+async def test_next_task_sends_long_poll_wait() -> None:
+    backend = FakeBackend()
+    client = BackendClient(
+        "http://b.test", "tok", poll_timeout_seconds=20, client=make_client(backend)
+    )
+    await client.next_task("w-test")
+    assert backend.next_task_waits == ["20"]
+    await client.aclose()
+
+
+@pytest.mark.asyncio
 async def test_next_task_returns_claimed() -> None:
     backend = FakeBackend()
     backend.add_task(instruction="x")
@@ -77,6 +88,6 @@ async def test_transport_error_is_retried() -> None:
     transport = httpx.MockTransport(handler)
     inner = httpx.AsyncClient(base_url="http://b.test", transport=transport)
     client = BackendClient("http://b.test", "tok", max_retries=3, client=inner)
-    assert await client.heartbeat("w-test") is True
+    assert (await client.heartbeat("w-test")).ok is True
     assert calls["n"] == 2  # first raised, retried, second succeeded
     await client.aclose()

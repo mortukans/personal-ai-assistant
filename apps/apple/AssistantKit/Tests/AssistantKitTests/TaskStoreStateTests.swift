@@ -69,6 +69,51 @@ final class TaskStoreStateTests: XCTestCase {
         XCTAssertEqual(taskStore.lastSequence(for: "t-1b2c3d4e"), 8)
     }
 
+    func testFilteredRefreshMergesWithoutClobberingUnfilteredList() async {
+        // Review finding 3.1: a status-filtered refresh must never replace the full list.
+        let stub = StubTransport()
+        let taskStore = makeStore(stub)
+        stub.enqueue(status: 200, json: "[\(task("t-1", .running)),\(task("t-2", .completed))]")
+        await taskStore.refreshTasks()
+        XCTAssertEqual(Set(taskStore.tasks.map(\.id)), ["t-1", "t-2"])
+
+        // Filtered fetch returns only running tasks, with t-1 now awaiting approval... merged in.
+        stub.enqueue(status: 200, json: "[\(task("t-1", .awaitingApproval))]")
+        await taskStore.refreshTasks(status: .awaitingApproval)
+        XCTAssertEqual(Set(taskStore.tasks.map(\.id)), ["t-1", "t-2"], "t-2 must survive a filtered refresh")
+        XCTAssertEqual(taskStore.tasks.first { $0.id == "t-1" }?.state, .awaitingApproval)
+        XCTAssertTrue(stub.lastRequest?.url?.query?.contains("status=awaiting_approval") == true)
+    }
+
+    func testLocalFilterNeverTouchesTheUnfilteredList() async {
+        // BUILD_SPEC §14: TasksView's filter is local over the unfiltered store (no server call).
+        let stub = StubTransport()
+        let taskStore = makeStore(stub)
+        stub.enqueue(status: 200, json: "[\(task("t-1", .running)),\(task("t-2", .completed)),\(task("t-3", .running))]")
+        await taskStore.refreshTasks()
+        let requestsBefore = stub.requests.count
+
+        XCTAssertEqual(Set(taskStore.tasks(filteredBy: .running).map(\.id)), ["t-1", "t-3"])
+        XCTAssertEqual(taskStore.tasks(filteredBy: .completed).map(\.id), ["t-2"])
+        XCTAssertTrue(taskStore.tasks(filteredBy: .failed).isEmpty)
+        XCTAssertEqual(taskStore.tasks(filteredBy: nil), taskStore.tasks)
+        XCTAssertEqual(Set(taskStore.tasks.map(\.id)), ["t-1", "t-2", "t-3"], "filtering must not mutate the list")
+        XCTAssertEqual(stub.requests.count, requestsBefore, "filtering must not hit the network")
+    }
+
+    func testIsTerminalPrefersDetailOverList() async {
+        let stub = StubTransport()
+        let taskStore = makeStore(stub)
+        stub.enqueue(status: 200, json: "[\(task("t-3", .running))]")
+        await taskStore.refreshTasks()
+        XCTAssertFalse(taskStore.isTerminal("t-3"))
+        XCTAssertFalse(taskStore.isTerminal("unknown"))
+        stub.enqueue(status: 200, json: task("t-3", .failed))   // detail
+        stub.enqueue(status: 200, json: "[]")                    // events
+        await taskStore.loadDetail("t-3")
+        XCTAssertTrue(taskStore.isTerminal("t-3"), "the streaming loop stops once the detail is terminal")
+    }
+
     func testOfflineSubmitKeepsDraftAndReportsNoSubmission() async {
         // WATCH-02: offline submission must not claim success, and nothing is lost.
         let offline = OfflineTransport()

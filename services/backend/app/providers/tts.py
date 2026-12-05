@@ -29,6 +29,7 @@ class MockTTS:
     """Deterministic synthetic audio. Offline."""
 
     name = "mock"
+    media_type = "audio/wav"
 
     async def synthesize(self, text: str, *, voice: str | None = None) -> bytes:
         return _tone_wav((text + (voice or "")).encode("utf-8"))
@@ -43,6 +44,7 @@ class ElevenLabsTTS:
     """
 
     name = "elevenlabs"
+    media_type = "audio/mpeg"
     base = "https://api.elevenlabs.io/v1/text-to-speech"
     default_voice = "21m00Tcm4TlvDq8ikWAM"
     model_id = "eleven_multilingual_v2"
@@ -79,6 +81,7 @@ class OpenAITTS:
     """
 
     name = "openai"
+    media_type = "audio/mpeg"
     endpoint = "https://api.openai.com/v1/audio/speech"
     model = "gpt-4o-mini-tts"
 

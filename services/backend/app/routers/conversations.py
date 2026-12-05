@@ -36,7 +36,21 @@ def create_conversation(
     )
     session.add(conv)
     session.commit()
-    return ConversationOut(id=conv.id, created_at=conv.created_at)
+    return ConversationOut(id=conv.id, created_at=conv.created_at, last_message_at=None)
+
+
+@router.get("/v1/conversations", response_model=list[ConversationOut])
+def list_conversations(
+    ctx: DeviceContext = Depends(require_device),
+    session: Session = Depends(get_session),
+) -> list[ConversationOut]:
+    """The owner's conversations, newest first (by last message, else creation)."""
+    rows = session.exec(select(Conversation).where(Conversation.user_id == ctx.user.id)).all()
+    rows = sorted(rows, key=lambda c: (c.last_message_at or c.created_at, c.id), reverse=True)
+    return [
+        ConversationOut(id=c.id, created_at=c.created_at, last_message_at=c.last_message_at)
+        for c in rows
+    ]
 
 
 @router.get("/v1/conversations/{id}/messages", response_model=list[MessageOut])
@@ -71,14 +85,16 @@ async def post_message(
         content=body.content, created_at=iso(), provider=None,
     )
     session.add(user_msg)
+    session.flush()
 
-    # Generate an assistant reply (mock provider by default, fully offline).
+    # Generate an assistant reply (mock provider by default, fully offline). The
+    # turns come from the stored history only: the flushed user message is already
+    # the last one, so it is never sent twice (BUILD_SPEC §13).
     chat = get_chat_model()
     history = session.exec(
         select(Message).where(Message.conversation_id == id).order_by(Message.created_at)
     ).all()
     turns = [ChatMessage(role=m.role, content=m.content or "") for m in history]
-    turns.append(ChatMessage(role="user", content=body.content))
     reply = await chat.complete(turns, model=get_settings().chat_model)
     assistant_msg = Message(
         id=new_id(), conversation_id=conv.id, role="assistant",

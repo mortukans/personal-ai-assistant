@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://personal-ai-assistant/contracts/schemas/assistant-turn.schema.json",
+  "title": "AssistantTurn",
+  "description": "Response of POST /v1/assistant/turns (BUILD_SPEC §13): the intent step. Exactly one of answer_text / proposed_task is non-null. Nothing here creates a task: the client creates it with POST /v1/tasks from proposed_task after the human confirms.",
+  "type": "object",
+  "required": ["turn_id", "conversation_id", "answer_text", "proposed_task", "provider", "model"],
+  "additionalProperties": false,
+  "properties": {
+    "turn_id": { "type": "string", "description": "UUIDv4; stable across idempotent repeats of the same client_request_id" },
+    "conversation_id": { "type": "string", "description": "The conversation the user text (and any answer) was stored in; created when the request had none" },
+    "answer_text": { "type": ["string", "null"], "description": "The assistant's answer, when the message was a question" },
+    "proposed_task": {
+      "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/ProposedTask" }],
+      "description": "A task proposal for the human to confirm, when the message asked for work on one of the owner's projects"
+    },
+    "provider": { "type": "string", "description": "Chat provider that decided (mock | anthropic)" },
+    "model": { "type": "string" }
+  },
+  "$defs": {
+    "ProposedTask": {
+      "type": "object",
+      "required": ["task_type", "project_id", "project_name", "instruction", "requested_capabilities", "max_runtime_seconds", "requires_review", "reason"],
+      "additionalProperties": false,
+      "properties": {
+        "task_type": { "type": "string", "enum": ["coding.request"] },
+        "project_id": { "type": "string", "description": "One of the owner's projects (the server never proposes a project the owner does not have)" },
+        "project_name": { "type": "string" },
+        "instruction": { "type": "string" },
+        "requested_capabilities": {
+          "type": "array",
+          "items": { "type": "string", "enum": ["read_repo", "edit_branch", "run_tests", "run_build", "format_code", "git_commit", "git_push", "network_access"] }
+        },
+        "max_runtime_seconds": { "type": "integer", "minimum": 30, "maximum": 86400 },
+        "requires_review": { "type": "boolean" },
+        "reason": { "type": "string", "description": "Why a task was proposed (shown to the human)" }
+      }
+    }
+  }
+}

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import fnmatch
 import os
+from collections.abc import MutableMapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
@@ -39,6 +40,44 @@ DEFAULT_SECRET_GLOBS: tuple[str, ...] = (
     "**/production.*",
     "**/prod.secrets.*",
 )
+
+
+# Environment variables that must never reach a child process or the Claude CLI
+# (BUILD_SPEC §12). A name is secret-hinted when it CONTAINS one of the substrings or
+# STARTS WITH one of the prefixes (case-insensitive). This is the single definition;
+# ``worker.main`` scrubs ``os.environ`` with it at startup and the command runner
+# filters its child env with it.
+SECRET_ENV_SUBSTRINGS: tuple[str, ...] = (
+    "TOKEN",
+    "SECRET",
+    "PASSWORD",
+    "PASSWD",
+    "API_KEY",
+    "APIKEY",
+    "CREDENTIAL",
+    "PRIVATE_KEY",
+)
+SECRET_ENV_PREFIXES: tuple[str, ...] = ("AWS_", "GH_", "GITHUB_", "ANTHROPIC")
+
+
+def is_secret_env_name(name: str) -> bool:
+    upper = name.upper()
+    return any(hint in upper for hint in SECRET_ENV_SUBSTRINGS) or any(
+        upper.startswith(prefix) for prefix in SECRET_ENV_PREFIXES
+    )
+
+
+def scrub_secret_env(environ: MutableMapping[str, str]) -> list[str]:
+    """Delete every secret-hinted variable from ``environ`` in place.
+
+    Returns the removed names (never the values). Settings are loaded into memory
+    before this runs, so the worker keeps what it needs and nothing it spawns inherits
+    a token or key by accident.
+    """
+    removed = [name for name in list(environ) if is_secret_env_name(name)]
+    for name in removed:
+        del environ[name]
+    return removed
 
 
 class SecretAccessDenied(PermissionError):

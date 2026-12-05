@@ -27,7 +27,7 @@
       }
     },
     "review_required": { "type": "boolean" },
-    "artifacts": { "type": "array", "items": { "type": "string", "description": "blob-store refs (diff-ref, log-ref)" } },
+    "artifacts": { "type": "array", "items": { "type": "string", "description": "artifact ids returned by POST /v1/tasks/{id}/artifacts (diff first, then logs); never placeholders" } },
     "commit_created": { "type": "boolean", "default": false },
     "pushed": { "type": "boolean", "default": false },
     "error": { "type": ["string", "null"] }

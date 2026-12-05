@@ -6,16 +6,16 @@
   "required": ["client_request_id", "task_type"],
   "additionalProperties": false,
   "properties": {
-    "client_request_id": { "type": "string", "format": "uuid", "description": "Idempotency key. Same value twice = same logical task." },
+    "client_request_id": { "type": "string", "format": "uuid", "minLength": 1, "maxLength": 128, "description": "Idempotency key. Same value twice = same logical task." },
     "project_id": { "type": ["string", "null"] },
     "worker_id": { "type": ["string", "null"] },
     "task_type": { "type": "string", "enum": ["coding.request", "assistant.query"] },
-    "instruction": { "type": "string" },
+    "instruction": { "type": "string", "maxLength": 8000 },
     "requested_capabilities": {
       "type": "array",
       "items": { "enum": ["read_repo", "edit_branch", "run_tests", "run_build", "format_code", "git_commit", "git_push", "network_access"] }
     },
-    "max_runtime_seconds": { "type": "integer", "default": 1800, "minimum": 1, "maximum": 14400 },
+    "max_runtime_seconds": { "type": "integer", "default": 1800, "minimum": 30, "maximum": 86400 },
     "requires_review": { "type": "boolean", "default": true }
   }
 }

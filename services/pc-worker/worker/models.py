@@ -120,7 +120,10 @@ class ClaimedTask(BaseModel):
     attempt: int = 1
     granted_capabilities: list[str] = Field(default_factory=list)
     path_key: str | None = None
-    max_runtime_seconds: int = 1800
+    # The user's runtime cap; the worker enforces it. Defaults mirror TaskCreate.
+    max_runtime_seconds: int = Field(default=1800, ge=1)
+    # Whether the result must be reviewed by a human; reported back as review_required.
+    requires_review: bool = True
 
 
 class TaskDetail(BaseModel):
@@ -133,6 +136,9 @@ class TaskDetail(BaseModel):
     latest_sequence: int = 0
     branch: str | None = None
     pending_approval: Approval | None = None
+    # The most recently created approval, decided or not (BUILD_SPEC §13): the
+    # approval loop polls this for the decision on its own ``git push``.
+    last_approval: Approval | None = None
 
 
 class TestResult(BaseModel):

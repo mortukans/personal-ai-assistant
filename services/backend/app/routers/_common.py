@@ -21,6 +21,8 @@ def task_out(task: Task) -> TaskOut:
         worker_id=task.worker_id,
         instruction=task.instruction or "",
         requested_capabilities=caps(task.requested_capabilities),
+        max_runtime_seconds=task.max_runtime_seconds or 1800,
+        requires_review=bool(task.requires_review if task.requires_review is not None else 1),
         created_at=task.created_at,
         updated_at=task.updated_at,
     )

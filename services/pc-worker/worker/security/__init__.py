@@ -12,9 +12,17 @@ from worker.security.allowlist import (
 )
 from worker.security.killswitch import KillSwitch
 from worker.security.paths import PathPolicyError, resolve_within_roots, validate_within_roots
-from worker.security.secrets import DEFAULT_SECRET_GLOBS, SecretAccessDenied, SecretsPolicy
+from worker.security.secrets import (
+    DEFAULT_SECRET_GLOBS,
+    SecretAccessDenied,
+    SecretsPolicy,
+    is_secret_env_name,
+    scrub_secret_env,
+)
 
 __all__ = [
+    "is_secret_env_name",
+    "scrub_secret_env",
     "CommandAllowlist",
     "CommandNotAllowed",
     "GitAllowlist",

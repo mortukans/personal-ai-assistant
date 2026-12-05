@@ -4,14 +4,14 @@ from __future__ import annotations
 
 from app.db import PairingCode
 
-from .conftest import Env
+from .conftest import Env, valid_public_key
 
 
 def _finish_body(code: str) -> dict:
     return {
         "pairing_code": code,
         "device_type": "watch",
-        "public_key": "base64-pubkey",
+        "public_key": valid_public_key(),
         "device_name": "My Watch",
     }
 

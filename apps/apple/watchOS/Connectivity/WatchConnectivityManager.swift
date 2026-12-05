@@ -20,17 +20,28 @@ final class WatchConnectivityManager: NSObject, @unchecked Sendable {
         guard let session else { return }
         session.delegate = self
         session.activate()
-        // Seed from any context already delivered.
-        if let snap = WatchSnapshot.from(applicationContext: session.receivedApplicationContext) {
-            onSnapshot?(snap)
-        }
+        // Seed from any context already delivered. Before activation completes this dictionary can
+        // still be empty, so `activationDidCompleteWith` reads it again (BUILD_SPEC §14).
+        deliverReceivedContext(session)
         #endif
     }
+
+    #if canImport(WatchConnectivity)
+    private func deliverReceivedContext(_ session: WCSession) {
+        let context = session.receivedApplicationContext
+        guard !context.isEmpty, let snap = WatchSnapshot.from(applicationContext: context) else { return }
+        onSnapshot?(snap)
+    }
+    #endif
 }
 
 #if canImport(WatchConnectivity)
 extension WatchConnectivityManager: WCSessionDelegate {
-    func session(_ session: WCSession, activationDidCompleteWith activationState: WCSessionActivationState, error: Error?) {}
+    func session(_ session: WCSession, activationDidCompleteWith activationState: WCSessionActivationState, error: Error?) {
+        // The phone's first snapshot may have landed only now; never drop it.
+        guard activationState == .activated else { return }
+        deliverReceivedContext(session)
+    }
 
     func session(_ session: WCSession, didReceiveApplicationContext applicationContext: [String: Any]) {
         if let snap = WatchSnapshot.from(applicationContext: applicationContext) {

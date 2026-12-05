@@ -29,7 +29,7 @@ cd services/backend
 python -m venv .venv; .\.venv\Scripts\Activate.ps1
 pip install -e ".[dev]"
 copy .env.example .env   # then edit
-uvicorn app.main:app --reload --port 8077
+python -m app --reload --port 8077
 ```
 
 ```powershell

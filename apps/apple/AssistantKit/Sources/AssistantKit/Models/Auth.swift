@@ -44,6 +44,25 @@ public struct PairStartResponse: Codable, Sendable, Hashable {
     public init(pairingCode: String, expiresAt: Date) { self.pairingCode = pairingCode; self.expiresAt = expiresAt }
 }
 
+/// `POST /v1/workers/pair/start` response (owner-authenticated). The challenge is completed on the
+/// PC with `python -m worker.pair <challenge>`.
+public struct WorkerPairStartResponse: Codable, Sendable, Hashable {
+    public let pairingChallenge: String
+    public let expiresAt: Date
+    enum CodingKeys: String, CodingKey { case pairingChallenge = "pairing_challenge"; case expiresAt = "expires_at" }
+    public init(pairingChallenge: String, expiresAt: Date) {
+        self.pairingChallenge = pairingChallenge; self.expiresAt = expiresAt
+    }
+}
+
+/// Pairing codes are case-insensitive (`xxxx-xxxx-xxxx` hex, generated lowercase; BUILD_SPEC §10).
+/// Both apps normalize typed input the same way before sending.
+public enum PairingCode {
+    public static func normalize(_ raw: String) -> String {
+        raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+}
+
 /// `POST /v1/auth/device/pair/finish` request.
 public struct PairFinishRequest: Codable, Sendable, Hashable {
     public let pairingCode: String

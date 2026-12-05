@@ -5,6 +5,6 @@
   { "event_id": "e-04", "task_id": "t-1b2c3d4e", "sequence": 4, "type": "task.analyzing", "occurred_at": "2026-12-02T12:00:05Z", "payload": { "note": "reading repo" }, "visibility": "owner" },
   { "event_id": "e-05", "task_id": "t-1b2c3d4e", "sequence": 5, "type": "task.modifying", "occurred_at": "2026-12-02T12:00:20Z", "payload": { "files": ["app/dates.py"] }, "visibility": "owner" },
   { "event_id": "e-06", "task_id": "t-1b2c3d4e", "sequence": 6, "type": "task.test_run.completed", "occurred_at": "2026-12-02T12:00:40Z", "payload": { "passed": 12, "failed": 0 }, "visibility": "owner" },
-  { "event_id": "e-07", "task_id": "t-1b2c3d4e", "sequence": 7, "type": "task.diff.ready", "occurred_at": "2026-12-02T12:00:41Z", "payload": { "artifact": "diff-ref:9c1a" }, "visibility": "owner" },
+  { "event_id": "e-07", "task_id": "t-1b2c3d4e", "sequence": 7, "type": "task.diff.ready", "occurred_at": "2026-12-02T12:00:41Z", "payload": { "artifact_id": "7c1e2a3b-4d5f-4a6b-8c7d-9e0f1a2b3c4d", "files": ["tests/test_example.py", "app/dates.py"] }, "visibility": "owner" },
   { "event_id": "e-08", "task_id": "t-1b2c3d4e", "sequence": 8, "type": "task.completed", "occurred_at": "2026-12-02T12:00:42Z", "payload": { "review_required": true }, "visibility": "owner" }
 ]
