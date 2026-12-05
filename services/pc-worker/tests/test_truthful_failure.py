@@ -13,7 +13,7 @@ from worker.models import ClaimedTask, ResultStatus
 async def test_failing_tests_reported_as_failed(git_repo: RepoInfo) -> None:
     backend = FakeBackend()
     task_id = backend.add_task(
-        instruction="please fail",  # keyword also drives mock into failure mode
+        instruction="[mock:failure] please fail",  # the tag drives the mock into failure mode
         granted_capabilities=["read_repo", "edit_branch", "run_tests"],
     )
     executor = build_executor(git_repo, backend, commands={"unit-tests": FAIL_CMD})

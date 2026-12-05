@@ -19,6 +19,7 @@ tags:
   - name: tasks
   - name: approvals
   - name: conversations
+  - name: assistant
   - name: audio
   - name: projects
   - name: integrations
@@ -47,6 +48,26 @@ paths:
       summary: Current user + calling device
       responses:
         "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/Me" } } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /v1/me/export:
+    get:
+      tags: [auth]
+      summary: Export the owner's data as one JSON document (audited me.export)
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/MeExport" } } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /v1/me:
+    delete:
+      tags: [auth]
+      summary: Delete the owner and everything they own (audited me.delete)
+      description: >
+        Revokes every device session and worker token, deletes the owner's rows (devices, sessions,
+        workers, projects, tasks, events, leases, approvals, artifacts, conversations, messages,
+        assistant turns, pairing codes, integrations, memory, retained audio) and their blobs, then
+        answers 204. Any later request with an old token is 401. The app signs out locally afterwards.
+      responses:
+        "204": { description: Deleted }
         "401": { $ref: "#/components/responses/Unauthorized" }
 
   /v1/auth/device/pair/start:
@@ -79,22 +100,32 @@ paths:
               properties:
                 pairing_code: { type: string }
                 device_type: { type: string, enum: [iphone, watch] }
-                public_key: { type: string, description: base64 device public key }
+                public_key: { type: string, description: "base64 of the 65-byte X9.63 (uncompressed, 0x04-prefixed) P-256 public key, e.g. CryptoKit P256.Signing.PublicKey.x963Representation. Validated for shape only (422 otherwise); signatures are not verified yet." }
                 device_name: { type: string }
       responses:
         "200": { description: Paired, content: { application/json: { schema: { $ref: "#/components/schemas/TokenPair" } } } }
+        "404": { $ref: "#/components/responses/NotFound" }
         "409": { $ref: "#/components/responses/Conflict" }
+        "422": { description: "public_key is not a valid P-256 key shape", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
   /v1/auth/token/refresh:
     post:
       tags: [auth]
       security: []
-      summary: Rotate access token using a refresh token
+      summary: Rotate access + refresh tokens using a refresh token
+      description: >
+        Refresh tokens live REFRESH_TOKEN_TTL (default 30 d, sliding on each rotation); an expired one
+        is 401 "refresh token expired". Reuse detection: presenting the refresh token that a session
+        already rotated away revokes every session of that device and answers 401
+        "refresh token reuse detected" (audit session.reuse_detected); the device must pair again.
+        Rate-limited per client IP (429 + Retry-After).
       requestBody:
         required: true
         content: { application/json: { schema: { type: object, required: [refresh_token], properties: { refresh_token: { type: string } } } } }
       responses:
         "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/TokenPair" } } } }
         "401": { $ref: "#/components/responses/Unauthorized" }
+        "429": { $ref: "#/components/responses/RateLimited" }
 
   /v1/devices:
     get:
@@ -109,6 +140,31 @@ paths:
       parameters: [{ name: device_id, in: path, required: true, schema: { type: string } }]
       responses:
         "204": { description: Revoked }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /v1/devices/{device_id}/push-token:
+    put:
+      tags: [devices]
+      summary: Register this device's APNs token for silent pushes (PUSH-01)
+      description: >
+        Device auth; a device may only register its OWN token (another device of the same owner is
+        403, a foreign device 404). Pushes are silent ({"aps": {"content-available": 1}}, no job data)
+        and sent on task.awaiting_approval and every terminal state; apps refetch state on wake.
+        A 410 / BadDeviceToken from APNs clears the stored token.
+      parameters: [{ name: device_id, in: path, required: true, schema: { type: string } }]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/PushTokenIn" } } } }
+      responses:
+        "204": { description: Stored }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/Validation" }
+    delete:
+      tags: [devices]
+      summary: Clear this device's push token
+      parameters: [{ name: device_id, in: path, required: true, schema: { type: string } }]
+      responses:
+        "204": { description: Cleared }
+        "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
 
   /v1/workers:
@@ -145,38 +201,106 @@ paths:
                 platform: { type: string }
                 capabilities: { type: array, items: { type: string } }
       responses:
-        "200": { description: Paired, content: { application/json: { schema: { type: object, required: [worker_id, worker_token], properties: { worker_id: { type: string }, worker_token: { type: string } } } } } }
+        "200": { description: Paired, content: { application/json: { schema: { $ref: "#/components/schemas/WorkerToken" } } } }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/workers/{worker_id}:
+    delete:
+      tags: [workers]
+      summary: Revoke a worker (device auth, owner)
+      description: >
+        Sets revoked_at; the worker token is rejected from then on (heartbeat / next-task -> 401, which
+        stops the worker through its heartbeat-failure path). Its leases are expired so the next scheduler
+        tick returns its claimed/running tasks to queued through the normal stale-lease recovery (the
+        destructive guard still applies). Idempotent; unknown or foreign ids are 404.
+      parameters: [{ name: worker_id, in: path, required: true, schema: { type: string } }]
+      responses:
+        "204": { description: Revoked }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /v1/workers/{worker_id}/pause:
+    post:
+      tags: [workers]
+      summary: Server kill switch — stop this worker from claiming (device auth, owner)
+      parameters: [{ name: worker_id, in: path, required: true, schema: { type: string } }]
+      responses:
+        "200": { description: Paused, content: { application/json: { schema: { $ref: "#/components/schemas/Worker" } } } }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /v1/workers/{worker_id}/resume:
+    post:
+      tags: [workers]
+      summary: Clear the pause (device auth, owner)
+      parameters: [{ name: worker_id, in: path, required: true, schema: { type: string } }]
+      responses:
+        "200": { description: Resumed, content: { application/json: { schema: { $ref: "#/components/schemas/Worker" } } } }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /v1/workers/{worker_id}/token/rotate:
+    post:
+      tags: [workers]
+      summary: Rotate the worker token (worker auth, own id only)
+      description: >
+        Returns a fresh token; the previous one stays valid for WORKER_TOKEN_GRACE_SECONDS (default 60)
+        so the worker can persist the new one before switching, then dies. Audited worker.token.rotate.
+      parameters: [{ name: worker_id, in: path, required: true, schema: { type: string } }]
+      responses:
+        "200": { description: Rotated, content: { application/json: { schema: { $ref: "#/components/schemas/WorkerToken" } } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
   /v1/workers/{worker_id}/heartbeat:
     post:
       tags: [workers]
       summary: Worker heartbeat (worker token)
+      description: Extends the worker's leases. paused=true means the owner paused the worker; log it and do not claim.
       parameters: [{ name: worker_id, in: path, required: true, schema: { type: string } }]
-      responses: { "200": { description: OK, content: { application/json: { schema: { type: object, properties: { ok: { type: boolean } } } } } } }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { type: object, required: [ok, paused], properties: { ok: { type: boolean }, paused: { type: boolean } } } } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
   /v1/workers/next-task:
     get:
       tags: [workers]
       summary: Long-poll claim of the next queued task for this worker (creates a lease)
-      parameters: [{ name: worker_id, in: query, required: true, schema: { type: string } }]
+      description: Holds the request open up to `wait` seconds, re-checking about once per second, then returns 204. A paused worker always gets 204; a revoked worker 401.
+      parameters:
+        - { name: worker_id, in: query, required: true, schema: { type: string } }
+        - { name: wait, in: query, required: false, schema: { type: integer, default: 20, minimum: 0, maximum: 25 } }
       responses:
         "200": { description: Claimed task, content: { application/json: { schema: { $ref: "#/components/schemas/ClaimedTask" } } } }
-        "204": { description: No task available }
+        "204": { description: "No task available (or the worker is paused)" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
 
   /v1/tasks:
     get:
       tags: [tasks]
-      summary: List tasks
-      parameters: [{ name: status, in: query, required: false, schema: { $ref: "#/components/schemas/TaskState" } }]
+      summary: List tasks (newest first, keyset-paginated)
+      parameters:
+        - { name: status, in: query, required: false, schema: { $ref: "#/components/schemas/TaskState" } }
+        - { name: limit, in: query, required: false, schema: { type: integer, default: 50, minimum: 1, maximum: 200 } }
+        - { name: before, in: query, required: false, schema: { type: string, format: date-time }, description: "A task created_at cursor (from X-Next-Before): only tasks created strictly earlier are returned." }
       responses:
-        "200": { description: OK, content: { application/json: { schema: { type: array, items: { $ref: "#/components/schemas/Task" } } } } }
+        "200":
+          description: OK (a JSON array; the next cursor, when a full page came back, is in X-Next-Before)
+          headers:
+            X-Next-Before: { description: "created_at of the last task of this page; pass as ?before= for the next page. Absent on the last page.", schema: { type: string, format: date-time } }
+          content: { application/json: { schema: { type: array, items: { $ref: "#/components/schemas/Task" } } } }
+        "422": { $ref: "#/components/responses/Validation" }
     post:
       tags: [tasks]
       summary: Create a task (idempotent via client_request_id)
+      description: >
+        project_id and worker_id, when given, must belong to the caller (403 otherwise). The same
+        client_request_id returns the existing task (200); a different payload under a reused id is 409.
+        task_type=assistant.query is answered inline by the chat provider (BUILD_SPEC §13): the task is
+        created and immediately finalized completed with result {status: completed, summary: <answer>,
+        files_changed: [], test_results: [], review_required: false, artifacts: []} and a task.answered
+        event; it is never queued or claimed (the response already shows state=completed). The watch
+        and phone use POST /v1/assistant/turns instead; this stays for compatibility.
       requestBody:
         required: true
         content: { application/json: { schema: { $ref: "#/components/schemas/TaskCreate" } } }
       responses:
         "201": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/Task" } } } }
-        "200": { description: Idempotent replay of an existing task, content: { application/json: { schema: { $ref: "#/components/schemas/Task" } } } }
+        "200": { description: "Idempotent replay of an existing task", content: { application/json: { schema: { $ref: "#/components/schemas/Task" } } } }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "422": { $ref: "#/components/responses/Validation" }
   /v1/tasks/{id}:
@@ -191,6 +315,11 @@ paths:
     get:
       tags: [tasks]
       summary: Events after a cursor (JSON array, or SSE with Accept text/event-stream)
+      description: >
+        JSON: returns the events with sequence > after. SSE: sends those events, then STAYS OPEN and
+        tails new events as they are appended (each frame has id: <sequence>), sending a comment
+        heartbeat every ~15s, and closes only once the task reaches a terminal state or the client
+        disconnects. Clients should still poll GET /v1/tasks/{id} as a fallback.
       parameters:
         - { name: id, in: path, required: true, schema: { type: string } }
         - { name: after, in: query, required: false, schema: { type: integer, default: 0 } }
@@ -201,7 +330,9 @@ paths:
       summary: Append a worker-produced event (worker token)
       parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
       requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/EventCreate" } } } }
-      responses: { "201": { description: Appended, content: { application/json: { schema: { $ref: "#/components/schemas/Event" } } } } }
+      responses:
+        "201": { description: Appended, content: { application/json: { schema: { $ref: "#/components/schemas/Event" } } } }
+        "422": { description: "type outside the EventType enum", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
   /v1/tasks/{id}/result:
     post:
       tags: [tasks]
@@ -209,22 +340,75 @@ paths:
       parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
       requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/CodingResult" } } } }
       responses: { "200": { description: Recorded, content: { application/json: { schema: { $ref: "#/components/schemas/TaskDetail" } } } } }
+  /v1/tasks/{id}/artifacts:
+    get:
+      tags: [tasks]
+      summary: List a task's artifacts (the diff, command logs) — owner-scoped
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { type: array, items: { $ref: "#/components/schemas/ArtifactMeta" } } } } }
+    post:
+      tags: [tasks]
+      summary: Upload an artifact's raw bytes (worker token). Kind and name are query params.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - { name: kind, in: query, required: true, schema: { type: string, enum: [diff, log] } }
+        - { name: name, in: query, required: false, schema: { type: string }, description: "e.g. unit-tests.log; defaults to patch.diff / <kind>.txt" }
+      requestBody:
+        required: true
+        content:
+          text/x-diff: { schema: { type: string } }
+          text/plain: { schema: { type: string } }
+          application/octet-stream: { schema: { type: string, format: binary } }
+      responses:
+        "201": { description: "Stored (content-addressed; re-uploading identical bytes returns the same artifact)", content: { application/json: { schema: { $ref: "#/components/schemas/ArtifactMeta" } } } }
+        "413": { description: "Larger than the cap (ARTIFACT_MAX_BYTES, default 5 MB); code payload_too_large", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "422": { $ref: "#/components/responses/Validation" }
+  /v1/tasks/{id}/artifacts/{artifact_id}:
+    get:
+      tags: [tasks]
+      summary: Download an artifact's bytes (owner-scoped)
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - { name: artifact_id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Bytes, content: { text/x-diff: { schema: { type: string } }, text/plain: { schema: { type: string } } } }
+        "404": { $ref: "#/components/responses/NotFound" }
   /v1/tasks/{id}/cancel:
     post:
       tags: [tasks]
       parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
       responses: { "202": { description: Cancellation requested } }
 
+  /v1/approvals:
+    get:
+      tags: [approvals]
+      summary: List this user's approvals across tasks (default = pending and unexpired)
+      parameters:
+        - { name: status, in: query, required: false, schema: { type: string, enum: [pending, decided, all], default: pending } }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { type: array, items: { $ref: "#/components/schemas/Approval" } } } } }
   /v1/approvals/{id}/decision:
     post:
       tags: [approvals]
+      summary: Decide an approval (single-use nonce, stale-hash and expiry checks)
+      description: >
+        Approved OR rejected returns a task in awaiting_approval to running with a
+        task.approval.decided {decision} event (BUILD_SPEC §13): the worker reads
+        TaskDetail.last_approval and pushes only on approved with a matching action_hash;
+        on rejected it skips the push and still completes the task (the commit is valid work).
+        A decision on a task in any other state only records the event.
       parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
       requestBody: { required: true, content: { application/json: { schema: { type: object, required: [decision, nonce], properties: { decision: { type: string, enum: [approved, rejected] }, nonce: { type: string } } } } } }
       responses:
         "200": { description: Recorded, content: { application/json: { schema: { $ref: "#/components/schemas/Approval" } } } }
-        "409": { description: Stale/expired/replayed approval, $ref: "#/components/responses/Conflict" }
+        "409": { $ref: "#/components/responses/Conflict" }
 
   /v1/conversations:
+    get:
+      tags: [conversations]
+      summary: The owner's conversations, newest first (by last message, else creation)
+      responses: { "200": { description: OK, content: { application/json: { schema: { type: array, items: { $ref: "#/components/schemas/Conversation" } } } } } }
     post:
       tags: [conversations]
       responses: { "201": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/Conversation" } } } } }
@@ -239,22 +423,60 @@ paths:
       requestBody: { required: true, content: { application/json: { schema: { type: object, required: [content], properties: { content: { type: string } } } } } }
       responses: { "201": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/Message" } } } } }
 
+  /v1/assistant/turns:
+    post:
+      tags: [assistant]
+      summary: The intent step — answer the message, or propose a task for the human to confirm
+      description: >
+        Device auth. Never creates a task (BUILD_SPEC §13). The chat provider decides from a structured
+        prompt listing the owner's projects; a task is proposed only when the text names one of the
+        owner's projects (case-insensitive) and asks for work on it. Unparseable provider output becomes
+        answer_text. The user text (and an answer) are stored as messages in conversation_id, which is
+        created when absent (404 unknown / 403 not yours). Idempotent on (owner, client_request_id):
+        a repeat returns the same turn (same turn_id and body). With the mock provider the decision is
+        deterministic: a project name plus a work verb (run tests|test|fix|implement|add|change|refactor|
+        update|build) proposes a task with [read_repo, edit_branch, run_tests] (build adds run_build);
+        anything else answers "[mock] <text>". The client turns proposed_task into POST /v1/tasks with
+        its own client_request_id after the human confirms.
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/AssistantTurnRequest" } } }
+      responses:
+        "200": { description: "The turn (also on an idempotent repeat)", content: { application/json: { schema: { $ref: "#/components/schemas/AssistantTurn" } } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/Validation" }
+
   /v1/audio/transcriptions:
     post:
       tags: [audio]
       summary: Transcribe a short audio clip
+      description: >
+        The part's content type must be one of audio/m4a, audio/mp4, audio/x-m4a, audio/aac, audio/wav,
+        audio/x-wav, audio/mpeg, application/octet-stream (415 otherwise); clips over AUDIO_MAX_BYTES
+        (default 2 MiB) are 413. Clips are not stored unless AUDIO_RETENTION_SECONDS > 0, in which case
+        they are kept for that long and then purged with their blob.
       requestBody:
         required: true
         content:
           multipart/form-data:
             schema: { type: object, required: [audio], properties: { audio: { type: string, format: binary }, locale: { type: string } } }
-      responses: { "200": { description: Transcript, content: { application/json: { schema: { type: object, required: [transcript], properties: { transcript: { type: string }, locale: { type: string }, confidence: { type: number } } } } } } }
+      responses:
+        "200": { description: Transcript, content: { application/json: { schema: { type: object, required: [transcript], properties: { transcript: { type: string }, locale: { type: [string, "null"] }, confidence: { type: [number, "null"] } } } } } }
+        "413": { description: "Clip larger than AUDIO_MAX_BYTES; code payload_too_large", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "415": { description: "Content type outside the allowlist; code unsupported_media_type", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
   /v1/audio/speech:
     post:
       tags: [audio]
       summary: Synthesize speech from text
       requestBody: { required: true, content: { application/json: { schema: { type: object, required: [text], properties: { text: { type: string }, voice: { type: string } } } } } }
-      responses: { "200": { description: Audio bytes, content: { audio/mpeg: { schema: { type: string, format: binary } } } } }
+      responses:
+        "200":
+          description: "Audio bytes. The media type follows TTS_PROVIDER: audio/wav for mock, audio/mpeg (MP3) for elevenlabs and openai."
+          content:
+            audio/wav: { schema: { type: string, format: binary } }
+            audio/mpeg: { schema: { type: string, format: binary } }
 
   /v1/projects:
     get:
@@ -296,6 +518,11 @@ components:
     NotFound: { description: Not found, content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
     Conflict: { description: Conflict, content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
     Validation: { description: Validation error, content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+    RateLimited:
+      description: "Too many requests from this client IP (RATE_LIMIT_PER_MINUTE, default 10/min with burst 10); code rate_limited"
+      headers:
+        Retry-After: { description: Seconds until the next request is accepted, schema: { type: integer } }
+      content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
   schemas:
     Error:
       type: object
@@ -333,8 +560,10 @@ components:
         id: { type: string }
         type: { type: string, enum: [iphone, watch] }
         name: { type: string }
-        last_seen_at: { type: string, format: date-time }
-        revoked_at: { type: string, format: date-time, nullable: true }
+        last_seen_at: { type: [string, "null"], format: date-time }
+        revoked_at: { type: [string, "null"], format: date-time }
+        public_key_fingerprint: { type: [string, "null"], description: "First 16 hex chars of sha256 over the raw 65-byte P-256 public key sent at pairing; null when the stored value is not a valid key (dev bootstrap). Identity evidence only: the backend does not verify signatures yet." }
+        push_registered: { type: boolean, description: "A push token is registered for this device (the token itself is never returned)." }
     Worker:
       type: object
       properties:
@@ -342,9 +571,10 @@ components:
         name: { type: string }
         platform: { type: string }
         capabilities: { type: array, items: { type: string } }
-        last_heartbeat: { type: string, format: date-time, nullable: true }
+        last_heartbeat: { type: [string, "null"], format: date-time }
         online: { type: boolean }
-        revoked_at: { type: string, format: date-time, nullable: true }
+        revoked_at: { type: [string, "null"], format: date-time }
+        paused: { type: boolean, description: "Server kill switch (POST /v1/workers/{id}/pause): a paused worker's next-task is always 204 and its heartbeat answers paused=true." }
     Project:
       type: object
       properties:
@@ -354,15 +584,16 @@ components:
         path_key: { type: string }
     TaskCreate:
       type: object
+      description: "Bounds are enforced server-side (422): instruction <= 8000 chars, max_runtime_seconds 30..86400, client_request_id 1..128 chars."
       required: [client_request_id, task_type]
       properties:
-        client_request_id: { type: string, format: uuid }
-        project_id: { type: string, nullable: true }
-        worker_id: { type: string, nullable: true }
+        client_request_id: { type: string, format: uuid, minLength: 1, maxLength: 128 }
+        project_id: { type: [string, "null"] }
+        worker_id: { type: [string, "null"] }
         task_type: { type: string, enum: [coding.request, assistant.query] }
-        instruction: { type: string }
+        instruction: { type: string, maxLength: 8000 }
         requested_capabilities: { type: array, items: { $ref: "#/components/schemas/Capability" } }
-        max_runtime_seconds: { type: integer, default: 1800 }
+        max_runtime_seconds: { type: integer, default: 1800, minimum: 30, maximum: 86400 }
         requires_review: { type: boolean, default: true }
     Task:
       type: object
@@ -370,10 +601,12 @@ components:
         id: { type: string }
         task_type: { type: string }
         state: { $ref: "#/components/schemas/TaskState" }
-        project_id: { type: string, nullable: true }
-        worker_id: { type: string, nullable: true }
+        project_id: { type: [string, "null"] }
+        worker_id: { type: [string, "null"] }
         instruction: { type: string }
         requested_capabilities: { type: array, items: { $ref: "#/components/schemas/Capability" } }
+        max_runtime_seconds: { type: integer, description: "As submitted (or the default), so clients can retry faithfully." }
+        requires_review: { type: boolean }
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
     TaskDetail:
@@ -382,9 +615,12 @@ components:
         - type: object
           properties:
             latest_sequence: { type: integer }
-            result: { $ref: "#/components/schemas/CodingResult" }
-            pending_approval: { $ref: "#/components/schemas/Approval" }
-            branch: { type: string, nullable: true }
+            granted_capabilities: { type: array, items: { $ref: "#/components/schemas/Capability" } }
+            result: { oneOf: [{ type: "null" }, { $ref: "#/components/schemas/CodingResult" }] }
+            pending_approval: { oneOf: [{ type: "null" }, { $ref: "#/components/schemas/Approval" }], description: "The undecided, unexpired approval if any (null once decided)." }
+            last_approval: { oneOf: [{ type: "null" }, { $ref: "#/components/schemas/Approval" }], description: "The most recently created approval of the task, decided or not (BUILD_SPEC §13). The worker polls this for the decision on its git push; it pushes only when decision=approved, decided_at is set and action_hash equals its own sha256 of '<task_id>|<action_summary>'." }
+            branch: { type: [string, "null"] }
+            artifacts: { type: array, items: { $ref: "#/components/schemas/ArtifactMeta" }, description: "Metadata for the task's uploaded artifacts (diff, logs)." }
     ClaimedTask:
       allOf:
         - $ref: "#/components/schemas/Task"
@@ -393,7 +629,9 @@ components:
             lease_expiry: { type: string, format: date-time }
             attempt: { type: integer }
             granted_capabilities: { type: array, items: { $ref: "#/components/schemas/Capability" } }
-            path_key: { type: string, nullable: true }
+            path_key: { type: [string, "null"] }
+            max_runtime_seconds: { type: integer, description: "The user's runtime cap for this task; the worker must enforce it." }
+            requires_review: { type: boolean }
     Event:
       type: object
       required: [event_id, task_id, sequence, type, occurred_at]
@@ -401,15 +639,19 @@ components:
         event_id: { type: string }
         task_id: { type: string }
         sequence: { type: integer }
-        type: { type: string }
+        type: { $ref: "#/components/schemas/EventType" }
         occurred_at: { type: string, format: date-time }
         payload: { type: object, additionalProperties: true }
         visibility: { type: string, enum: [owner], default: owner }
+    EventType:
+      type: string
+      description: "See contracts/events/event-envelope.schema.json. task.answered = an assistant.query answered inline (payload {provider, model}); task.awaiting_approval payload {capability, action_summary, risk_level, branch, commit}; task.approval.decided payload {decision}. A worker event with a type outside this enum is a 422."
+      enum: [task.created, task.validated, task.queued, task.claimed, task.started, task.progress, task.analyzing, task.modifying, task.test_run.completed, task.awaiting_approval, task.approval.decided, task.diff.ready, task.answered, task.completed, task.failed, task.canceled, task.expired]
     EventCreate:
       type: object
       required: [type]
       properties:
-        type: { type: string }
+        type: { $ref: "#/components/schemas/EventType" }
         payload: { type: object, additionalProperties: true }
     CodingResult:
       type: object
@@ -422,25 +664,100 @@ components:
         files_changed: { type: array, items: { type: string } }
         test_results: { type: array, items: { type: object, properties: { command_id: { type: string }, passed: { type: integer }, failed: { type: integer }, exit_code: { type: integer } } } }
         review_required: { type: boolean }
-        artifacts: { type: array, items: { type: string } }
-        commit_created: { type: boolean }
-        pushed: { type: boolean }
-        error: { type: string, nullable: true }
+        artifacts: { type: array, items: { type: string }, description: "Artifact ids returned by POST /v1/tasks/{id}/artifacts (the diff first, then logs). Never placeholders." }
+        commit_created: { type: boolean, description: "True only if the worker committed on the per-attempt branch (requires the git_commit capability)." }
+        pushed: { type: boolean, description: "Evidence-only: true iff refs/remotes/origin/<branch> moved after the worker's approved push (git push origin HEAD:refs/heads/<branch>)." }
+        error: { type: [string, "null"], description: "Failure reason and/or notes, e.g. 'push rejected by user', 'push approval expired', 'push skipped: no commit to push'." }
+    ArtifactMeta:
+      type: object
+      required: [id, task_id, kind, name, size, created_at]
+      properties:
+        id: { type: string }
+        task_id: { type: string }
+        kind: { type: string, enum: [diff, log, result] }
+        name: { type: string }
+        size: { type: integer, description: bytes }
+        content_hash: { type: string, description: sha256 hex }
+        created_at: { type: string, format: date-time }
     Approval:
       type: object
       properties:
         id: { type: string }
         task_id: { type: string }
-        action_summary: { type: string }
-        action_hash: { type: string }
+        action_summary: { type: string, description: "The exact command shown verbatim to the approver, e.g. 'git push origin ai/task-<id>-a1'." }
+        action_hash: { type: string, description: "sha256 hex of '<task_id>|<action_summary>' (UTF-8). The worker recomputes it and pushes only on a match (APR-01)." }
         risk_level: { $ref: "#/components/schemas/RiskClass" }
         expires_at: { type: string, format: date-time }
         nonce: { type: string }
-        decision: { type: string, enum: [approved, rejected], nullable: true }
-        decided_at: { type: string, format: date-time, nullable: true }
+        decision: { type: [string, "null"], enum: [approved, rejected, null] }
+        decided_at: { type: [string, "null"], format: date-time }
+        decided_by: { type: [string, "null"], description: "device_id that decided" }
     Conversation:
       type: object
-      properties: { id: { type: string }, created_at: { type: string, format: date-time } }
+      required: [id, created_at]
+      properties:
+        id: { type: string }
+        created_at: { type: string, format: date-time }
+        last_message_at: { type: [string, "null"], format: date-time }
+    AssistantTurnRequest:
+      type: object
+      required: [client_request_id, text, source]
+      properties:
+        client_request_id: { type: string, format: uuid, description: "Idempotency key per owner." }
+        text: { type: string, minLength: 1 }
+        conversation_id: { type: [string, "null"], description: "Created when absent." }
+        locale: { type: [string, "null"] }
+        source: { type: string, enum: [watch, phone] }
+    ProposedTask:
+      type: object
+      required: [task_type, project_id, project_name, instruction, requested_capabilities, max_runtime_seconds, requires_review, reason]
+      properties:
+        task_type: { type: string, enum: [coding.request] }
+        project_id: { type: string }
+        project_name: { type: string }
+        instruction: { type: string }
+        requested_capabilities: { type: array, items: { $ref: "#/components/schemas/Capability" } }
+        max_runtime_seconds: { type: integer, default: 1800 }
+        requires_review: { type: boolean, default: true }
+        reason: { type: string }
+    AssistantTurn:
+      type: object
+      description: "Exactly one of answer_text / proposed_task is non-null (contracts/schemas/assistant-turn.schema.json)."
+      required: [turn_id, conversation_id, answer_text, proposed_task, provider, model]
+      properties:
+        turn_id: { type: string }
+        conversation_id: { type: string }
+        answer_text: { type: [string, "null"] }
+        proposed_task: { oneOf: [{ type: "null" }, { $ref: "#/components/schemas/ProposedTask" }] }
+        provider: { type: string }
+        model: { type: string }
+    PushTokenIn:
+      type: object
+      required: [token, platform, environment]
+      properties:
+        token: { type: string, minLength: 1, maxLength: 512, description: "APNs device token (hex)." }
+        platform: { type: string, enum: [ios, watchos] }
+        environment: { type: string, enum: [sandbox, production] }
+    WorkerToken:
+      type: object
+      required: [worker_id, worker_token]
+      properties:
+        worker_id: { type: string }
+        worker_token: { type: string, description: "Returned exactly once; only its hash is stored." }
+    MeExport:
+      type: object
+      description: "The owner's data (BUILD_SPEC §14). Never tokens, token hashes, device public keys, push tokens, provider keys or project path keys."
+      required: [exported_at, user, devices, workers, projects, tasks, conversations, approvals, audit_events]
+      properties:
+        exported_at: { type: string, format: date-time }
+        user: { type: object, properties: { id: { type: string }, created_at: { type: string, format: date-time } } }
+        devices: { type: array, items: { type: object, additionalProperties: true, description: "Device fields without public_key / push_token (public_key_fingerprint, push_registered, push_platform)." } }
+        workers: { type: array, items: { type: object, additionalProperties: true, description: "Worker fields without token hashes." } }
+        projects: { type: array, items: { type: object, required: [id, display_name, worker_id], properties: { id: { type: string }, display_name: { type: string }, worker_id: { type: string } } } }
+        tasks: { type: array, items: { type: object, additionalProperties: true, description: "Task + granted_capabilities + result + events + artifact metadata." } }
+        conversations: { type: array, items: { type: object, additionalProperties: true, description: "Conversation with its messages." } }
+        approvals: { type: array, items: { type: object, additionalProperties: true, description: "Approval without nonce / action_hash." } }
+        audit_events: { type: array, items: { type: object, additionalProperties: true, description: "Audit rows whose actor is the owner, one of their devices or workers." } }
     Message:
       type: object
       properties:
@@ -449,4 +766,4 @@ components:
         role: { type: string, enum: [user, assistant, system] }
         content: { type: string }
         created_at: { type: string, format: date-time }
-        provider: { type: string, nullable: true }
+        provider: { type: [string, "null"] }

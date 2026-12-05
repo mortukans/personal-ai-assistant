@@ -39,6 +39,11 @@ class DeviceOut(BaseModel):
     name: str | None = None
     last_seen_at: str | None = None
     revoked_at: str | None = None
+    # First 16 hex chars of sha256 over the raw 65-byte P-256 public key; null
+    # for devices whose stored key is not a valid key (e.g. the dev bootstrap).
+    public_key_fingerprint: str | None = None
+    # Whether a push token is registered (the token itself is never returned).
+    push_registered: bool = False
 
 
 class Me(BaseModel):
@@ -54,8 +59,15 @@ class PairStartOut(BaseModel):
 class DevicePairFinish(BaseModel):
     pairing_code: str
     device_type: Literal["iphone", "watch"]
+    # base64 of the 65-byte X9.63 (uncompressed, 0x04-prefixed) P-256 public key.
     public_key: str
     device_name: str
+
+
+class PushTokenIn(BaseModel):
+    token: str = Field(min_length=1, max_length=512)
+    platform: Literal["ios", "watchos"]
+    environment: Literal["sandbox", "production"]
 
 
 class TokenPair(BaseModel):
@@ -79,6 +91,13 @@ class WorkerOut(BaseModel):
     last_heartbeat: str | None = None
     online: bool = False
     revoked_at: str | None = None
+    # Server kill switch (BUILD_SPEC §14): a paused worker never claims.
+    paused: bool = False
+
+
+class WorkerTokenOut(BaseModel):
+    worker_id: str
+    worker_token: str
 
 
 class WorkerPairStartOut(BaseModel):
@@ -100,6 +119,8 @@ class WorkerPairFinishOut(BaseModel):
 
 class HeartbeatOut(BaseModel):
     ok: bool = True
+    # True while the owner has paused this worker: log it and do not claim.
+    paused: bool = False
 
 
 # ---- projects ------------------------------------------------------------
@@ -119,14 +140,23 @@ class ProjectCreate(BaseModel):
 
 # ---- tasks ---------------------------------------------------------------
 
+# Bounds enforced server-side (BUILD_SPEC §14); violations are a 422.
+INSTRUCTION_MAX_CHARS = 8000
+CLIENT_REQUEST_ID_MAX_CHARS = 128
+MAX_RUNTIME_MIN_SECONDS = 30
+MAX_RUNTIME_MAX_SECONDS = 86400
+
+
 class TaskCreate(BaseModel):
-    client_request_id: str
+    client_request_id: str = Field(min_length=1, max_length=CLIENT_REQUEST_ID_MAX_CHARS)
     project_id: str | None = None
     worker_id: str | None = None
     task_type: Literal["coding.request", "assistant.query"]
-    instruction: str = ""
+    instruction: str = Field(default="", max_length=INSTRUCTION_MAX_CHARS)
     requested_capabilities: list[Capability] = Field(default_factory=list)
-    max_runtime_seconds: int = 1800
+    max_runtime_seconds: int = Field(
+        default=1800, ge=MAX_RUNTIME_MIN_SECONDS, le=MAX_RUNTIME_MAX_SECONDS
+    )
     requires_review: bool = True
 
 
@@ -138,6 +168,9 @@ class TaskOut(BaseModel):
     worker_id: str | None = None
     instruction: str = ""
     requested_capabilities: list[str] = Field(default_factory=list)
+    # Echoed so clients can retry a task faithfully (BUILD_SPEC §11).
+    max_runtime_seconds: int = 1800
+    requires_review: bool = True
     created_at: str
     updated_at: str
 
@@ -174,6 +207,22 @@ class ApprovalOut(BaseModel):
     nonce: str
     decision: str | None = None
     decided_at: str | None = None
+    decided_by: str | None = None
+
+
+ArtifactKind = Literal["diff", "log"]
+
+
+class ArtifactMeta(BaseModel):
+    """Metadata for an uploaded artifact; the bytes come from the download route."""
+
+    id: str
+    task_id: str
+    kind: str
+    name: str
+    size: int
+    content_hash: str | None = None
+    created_at: str
 
 
 class TaskDetail(TaskOut):
@@ -181,7 +230,10 @@ class TaskDetail(TaskOut):
     granted_capabilities: list[str] = Field(default_factory=list)
     result: CodingResult | None = None
     pending_approval: ApprovalOut | None = None
+    # The most recently created approval, decided or not (the worker polls it; §13).
+    last_approval: ApprovalOut | None = None
     branch: str | None = None
+    artifacts: list[ArtifactMeta] = Field(default_factory=list)
 
 
 class ClaimedTask(TaskOut):
@@ -189,6 +241,9 @@ class ClaimedTask(TaskOut):
     attempt: int
     granted_capabilities: list[str] = Field(default_factory=list)
     path_key: str | None = None
+    # The user's runtime cap; the worker must enforce it (the server backstops).
+    max_runtime_seconds: int = 1800
+    requires_review: bool = True
 
 
 class EventOut(BaseModel):
@@ -202,6 +257,7 @@ class EventOut(BaseModel):
 
 
 class EventCreate(BaseModel):
+    # Must be one of the contract's event types (state_machine.EVENT_TYPES); 422 otherwise.
     type: str
     payload: dict = Field(default_factory=dict)
 
@@ -216,6 +272,7 @@ class ApprovalDecision(BaseModel):
 class ConversationOut(BaseModel):
     id: str
     created_at: str
+    last_message_at: str | None = None
 
 
 class MessageCreate(BaseModel):
@@ -240,6 +297,56 @@ class TranscriptionOut(BaseModel):
 class SpeechIn(BaseModel):
     text: str
     voice: str | None = None
+
+
+# ---- assistant turns (BUILD_SPEC §13) --------------------------------------
+
+class AssistantTurnRequest(BaseModel):
+    client_request_id: str
+    text: str = Field(min_length=1)
+    conversation_id: str | None = None
+    locale: str | None = None
+    source: Literal["watch", "phone"]
+
+
+class ProposedTask(BaseModel):
+    """What the client may turn into ``POST /v1/tasks`` after the human confirms."""
+
+    task_type: Literal["coding.request"] = "coding.request"
+    project_id: str
+    project_name: str
+    instruction: str
+    requested_capabilities: list[Capability] = Field(default_factory=list)
+    max_runtime_seconds: int = 1800
+    requires_review: bool = True
+    reason: str
+
+
+class AssistantTurn(BaseModel):
+    """Exactly one of ``answer_text`` / ``proposed_task`` is non-null."""
+
+    turn_id: str
+    conversation_id: str
+    answer_text: str | None = None
+    proposed_task: ProposedTask | None = None
+    provider: str
+    model: str
+
+
+# ---- me: export / delete (BUILD_SPEC §14) ---------------------------------
+
+class MeExport(BaseModel):
+    """The owner's data. Never tokens, token hashes, keys, push tokens or paths."""
+
+    exported_at: str
+    user: UserOut
+    devices: list[dict] = Field(default_factory=list)
+    workers: list[dict] = Field(default_factory=list)
+    projects: list[dict] = Field(default_factory=list)
+    tasks: list[dict] = Field(default_factory=list)
+    conversations: list[dict] = Field(default_factory=list)
+    approvals: list[dict] = Field(default_factory=list)
+    audit_events: list[dict] = Field(default_factory=list)
 
 
 # ---- integrations --------------------------------------------------------

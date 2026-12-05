@@ -7,7 +7,7 @@
   "files_changed": ["tests/test_example.py", "app/dates.py"],
   "test_results": [{ "command_id": "unit-tests", "passed": 12, "failed": 0, "exit_code": 0 }],
   "review_required": true,
-  "artifacts": ["diff-ref:9c1a...", "log-ref:4b2e..."],
+  "artifacts": ["7c1e2a3b-4d5f-4a6b-8c7d-9e0f1a2b3c4d", "0b9a8c7d-6e5f-4a4b-9c3d-2e1f0a9b8c7d"],
   "commit_created": false,
   "pushed": false,
   "error": null

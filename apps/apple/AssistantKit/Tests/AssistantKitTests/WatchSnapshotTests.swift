@@ -19,6 +19,20 @@ final class WatchSnapshotTests: XCTestCase {
         XCTAssertEqual(restored.workerOnline, true)
     }
 
+    func testBackendURLRoundTripsAndIsOptional() throws {
+        let withURL = WatchSnapshot(backendURL: "https://pc.tailnet.ts.net:8443")
+        let restored = try XCTUnwrap(WatchSnapshot.from(applicationContext: try withURL.asApplicationContext()))
+        XCTAssertEqual(restored.backendURL, "https://pc.tailnet.ts.net:8443")
+        // The watch validates what it adopts, exactly like typed input.
+        XCTAssertNoThrow(try AppConfig.validatedBackendURL(try XCTUnwrap(restored.backendURL)))
+
+        // A context from an older phone build (no backend_url key) still decodes.
+        var legacy = try WatchSnapshot().asApplicationContext()
+        legacy.removeValue(forKey: "backendURL")
+        let decoded = try XCTUnwrap(WatchSnapshot.from(applicationContext: legacy))
+        XCTAssertNil(decoded.backendURL)
+    }
+
     func testStalenessWindow() {
         let snap = WatchSnapshot(generatedAt: Date(timeIntervalSince1970: 1000))
         XCTAssertTrue(snap.isStale(asOf: Date(timeIntervalSince1970: 1000 + 300)))

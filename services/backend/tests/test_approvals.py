@@ -1,4 +1,7 @@
-"""APR-01 (stale hash), APR-02 (replayed nonce), and deny-on-expiry."""
+"""APR-01 (stale hash), APR-02 (replayed nonce), and deny-on-expiry.
+
+The lifecycle side of a decision (approved/rejected -> running, last_approval)
+is covered in test_phase5.py (BUILD_SPEC §13)."""
 
 from __future__ import annotations
 
@@ -31,7 +34,7 @@ def _task_awaiting_approval(env: Env, creds: dict) -> str:
         json={
             "type": "task.awaiting_approval",
             "payload": {
-                "action_summary": "git push ai/task to origin",
+                "action_summary": "git push origin ai/task-x-a1",
                 "risk_level": "git_write",
                 "capability": "git_push",
             },

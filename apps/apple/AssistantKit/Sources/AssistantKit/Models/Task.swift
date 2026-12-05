@@ -79,6 +79,23 @@ public struct TaskCreate: Codable, Sendable, Hashable {
         self.maxRuntimeSeconds = maxRuntimeSeconds
         self.requiresReview = requiresReview
     }
+
+    /// Build the `POST /v1/tasks` body from an assistant-proposed task once the user confirmed it
+    /// (BUILD_SPEC §13). The client mints its OWN `client_request_id` (fresh UUID by default); the
+    /// turn's id is never reused. `workerId` is optional: the backend binds a project task to the
+    /// project's worker, so callers that know it may pass it, others leave it nil.
+    public init(from proposed: ProposedTask,
+                clientRequestId: String = UUID().uuidString.lowercased(),
+                workerId: String? = nil) {
+        self.init(clientRequestId: clientRequestId,
+                  projectId: proposed.projectId,
+                  workerId: workerId,
+                  taskType: proposed.taskType,
+                  instruction: proposed.instruction,
+                  requestedCapabilities: proposed.requestedCapabilities,
+                  maxRuntimeSeconds: proposed.maxRuntimeSeconds,
+                  requiresReview: proposed.requiresReview)
+    }
 }
 
 /// Response for `GET /v1/tasks/{id}`. Matches openapi `TaskDetail` (Task + extras).
@@ -87,9 +104,28 @@ public struct TaskDetail: Codable, Sendable, Identifiable, Hashable {
     public let latestSequence: Int?
     public let result: CodingResult?
     public let pendingApproval: Approval?
+    /// The most recently created approval of the task, decided or not (BUILD_SPEC §13). Lets the
+    /// detail screen say "push approved/rejected at …" after the decision, when `pendingApproval`
+    /// is already nil. `nil` from an older backend.
+    public let lastApproval: Approval?
     public let branch: String?
+    /// Metadata for the task's uploaded artifacts (diff, logs). Empty when absent (older backend).
+    public let artifacts: [ArtifactMeta]
+    /// The user's runtime cap / review flag as submitted. Decoded when present so Retry can
+    /// re-submit faithfully; `nil` otherwise.
+    /// VERIFY: the openapi `TaskDetail` (and the backend `TaskDetailOut`) do not currently return
+    /// these two fields — only `ClaimedTask` does — so callers must fall back to the contract
+    /// defaults (1800 s / true) when nil.
+    public let maxRuntimeSeconds: Int?
+    public let requiresReview: Bool?
 
     public var id: String { task.id }
+
+    /// The uploaded patch, identified by kind (never by a name prefix). Nil when the worker had
+    /// nothing to upload or the upload failed (the result's `error` then says so).
+    public var diffArtifact: ArtifactMeta? { artifacts.first { $0.kind == .diff } }
+    /// Command-output logs, in upload order.
+    public var logArtifacts: [ArtifactMeta] { artifacts.filter { $0.kind == .log } }
 
     // TaskDetail is allOf(Task, {latest_sequence,...}) — flat JSON, so decode both from the same container.
     public init(from decoder: Decoder) throws {
@@ -98,7 +134,11 @@ public struct TaskDetail: Codable, Sendable, Identifiable, Hashable {
         self.latestSequence = try c.decodeIfPresent(Int.self, forKey: .latestSequence)
         self.result = try c.decodeIfPresent(CodingResult.self, forKey: .result)
         self.pendingApproval = try c.decodeIfPresent(Approval.self, forKey: .pendingApproval)
+        self.lastApproval = try c.decodeIfPresent(Approval.self, forKey: .lastApproval)
         self.branch = try c.decodeIfPresent(String.self, forKey: .branch)
+        self.artifacts = try c.decodeIfPresent([ArtifactMeta].self, forKey: .artifacts) ?? []
+        self.maxRuntimeSeconds = try c.decodeIfPresent(Int.self, forKey: .maxRuntimeSeconds)
+        self.requiresReview = try c.decodeIfPresent(Bool.self, forKey: .requiresReview)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -107,19 +147,31 @@ public struct TaskDetail: Codable, Sendable, Identifiable, Hashable {
         try c.encodeIfPresent(latestSequence, forKey: .latestSequence)
         try c.encodeIfPresent(result, forKey: .result)
         try c.encodeIfPresent(pendingApproval, forKey: .pendingApproval)
+        try c.encodeIfPresent(lastApproval, forKey: .lastApproval)
         try c.encodeIfPresent(branch, forKey: .branch)
+        try c.encode(artifacts, forKey: .artifacts)
+        try c.encodeIfPresent(maxRuntimeSeconds, forKey: .maxRuntimeSeconds)
+        try c.encodeIfPresent(requiresReview, forKey: .requiresReview)
     }
 
     enum CodingKeys: String, CodingKey {
         case latestSequence = "latest_sequence"
         case result
         case pendingApproval = "pending_approval"
+        case lastApproval = "last_approval"
         case branch
+        case artifacts
+        case maxRuntimeSeconds = "max_runtime_seconds"
+        case requiresReview = "requires_review"
     }
 
     public init(task: AssistantTask, latestSequence: Int?, result: CodingResult?,
-                pendingApproval: Approval?, branch: String?) {
+                pendingApproval: Approval?, branch: String?, artifacts: [ArtifactMeta] = [],
+                maxRuntimeSeconds: Int? = nil, requiresReview: Bool? = nil,
+                lastApproval: Approval? = nil) {
         self.task = task; self.latestSequence = latestSequence; self.result = result
-        self.pendingApproval = pendingApproval; self.branch = branch
+        self.pendingApproval = pendingApproval; self.lastApproval = lastApproval
+        self.branch = branch; self.artifacts = artifacts
+        self.maxRuntimeSeconds = maxRuntimeSeconds; self.requiresReview = requiresReview
     }
 }

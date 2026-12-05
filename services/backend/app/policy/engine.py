@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from sqlmodel import Session, select
 
-from ..db import Approval
+from ..db import Approval, Task
 from ..errors import conflict
 from ..ids import action_hash as hash_action
 from ..ids import is_past, iso, iso_in, new_id, nonce
@@ -108,6 +108,7 @@ def create_approval(
         decision=None,
         decided_at=None,
         decided_by=None,
+        created_at=iso(),
     )
     session.add(approval)
     return approval
@@ -152,8 +153,47 @@ def decide_approval(
     return approval
 
 
+def is_pending(approval: Approval) -> bool:
+    """Undecided AND unexpired (an expired approval is denied by default)."""
+    return approval.decision is None and not is_past(approval.expires_at)
+
+
 def pending_approval_for_task(session: Session, task_id: str) -> Approval | None:
     rows = session.exec(
         select(Approval).where(Approval.task_id == task_id, Approval.decision.is_(None))
     ).all()
-    return rows[-1] if rows else None
+    pending = [a for a in rows if is_pending(a)]
+    return pending[-1] if pending else None
+
+
+def last_approval_for_task(session: Session, task_id: str) -> Approval | None:
+    """The most recently created approval of the task, decided or not (§13).
+
+    The worker polls this to learn the decision (``pending_approval`` hides a
+    decided one). Rows from before Phase 5 have no ``created_at``; they sort last.
+    """
+    rows = session.exec(
+        select(Approval)
+        .where(Approval.task_id == task_id)
+        .order_by(Approval.created_at.desc(), Approval.expires_at.desc())
+    ).all()
+    return rows[0] if rows else None
+
+
+def list_approvals_for_owner(session: Session, owner_id: str, status: str) -> list[Approval]:
+    """Owner-scoped approvals across tasks.
+
+    ``pending`` = undecided and unexpired; ``decided`` = a decision recorded;
+    ``all`` = every approval on the owner's tasks.
+    """
+    rows = session.exec(
+        select(Approval)
+        .join(Task, Task.id == Approval.task_id)
+        .where(Task.owner_id == owner_id)
+        .order_by(Approval.expires_at)
+    ).all()
+    if status == "pending":
+        return [a for a in rows if is_pending(a)]
+    if status == "decided":
+        return [a for a in rows if a.decision is not None]
+    return list(rows)

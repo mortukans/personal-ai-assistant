@@ -37,6 +37,7 @@ class RepoInfo:
     root: Path
     repo_path: Path
     path_key: str = PATH_KEY
+    origin_path: Path | None = None  # the bare ``origin`` (git_repo_with_origin)
 
 
 @pytest.fixture
@@ -63,6 +64,25 @@ def git_repo(tmp_path: Path) -> RepoInfo:
     return RepoInfo(root=root, repo_path=repo)
 
 
+@pytest.fixture
+def git_repo_with_origin(git_repo: RepoInfo, tmp_path: Path) -> RepoInfo:
+    """The temp repo plus a bare ``origin`` remote (the only push target, BUILD_SPEC §13)."""
+    bare = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True, capture_output=True)
+    _git(git_repo.repo_path, "remote", "add", "origin", str(bare))
+    git_repo.origin_path = bare
+    return git_repo
+
+
+def remote_branch_sha(bare: Path, branch: str) -> str | None:
+    """``refs/heads/<branch>`` in the bare origin, or None when it does not exist."""
+    proc = subprocess.run(
+        ["git", "-C", str(bare), "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"],
+        capture_output=True, text=True,
+    )
+    return proc.stdout.strip() or None if proc.returncode == 0 else None
+
+
 def build_settings(repo: RepoInfo, commands: dict[str, list[str]] | None = None) -> Settings:
     return Settings(
         backend_url="http://backend.test",
@@ -74,15 +94,18 @@ def build_settings(repo: RepoInfo, commands: dict[str, list[str]] | None = None)
         project_commands={repo.path_key: dict(commands or {})},
         poll_timeout_seconds=1,
         heartbeat_seconds=1,
+        # Never spool into the real var/spool, nor build worktrees in var/worktrees, from tests.
+        spool_dir=str(repo.root.parent / "spool"),
+        worktree_dir=str(repo.root.parent / "worktrees"),
     )
 
 
-def make_backend_client(backend: FakeBackend) -> BackendClient:
+def make_backend_client(backend: FakeBackend, *, max_retries: int = 4) -> BackendClient:
     return BackendClient(
         "http://backend.test",
         "worker-token",
         poll_timeout_seconds=1,
-        max_retries=4,
+        max_retries=max_retries,
         client=make_client(backend),
     )
 
@@ -92,9 +115,11 @@ def build_executor(
     backend: FakeBackend,
     commands: dict[str, list[str]] | None = None,
     adapter_factory=None,
+    *,
+    max_retries: int = 4,
 ) -> JobExecutor:
     settings = build_settings(repo, commands)
-    client = make_backend_client(backend)
+    client = make_backend_client(backend, max_retries=max_retries)
     return JobExecutor(
         settings=settings,
         client=client,

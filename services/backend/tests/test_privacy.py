@@ -63,7 +63,7 @@ def test_priv_02_live_request_does_not_log_token(env: Env):
     root.addHandler(handler)
     try:
         resp = env.client.get(
-            f"/v1/workers/next-task?worker_id={creds['worker_id']}",
+            f"/v1/workers/next-task?worker_id={creds['worker_id']}&wait=0",
             headers=Env.worker_headers(creds),
         )
         assert resp.status_code in (200, 204)

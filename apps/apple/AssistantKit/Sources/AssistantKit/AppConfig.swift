@@ -38,6 +38,59 @@ public struct AppConfig: Sendable {
     public enum Keys {
         public static let backendBaseURLOverride = "backendBaseURLOverride"
     }
+
+    // MARK: - Backend URL entry (BUILD_SPEC §10: set + validate the URL BEFORE pairing)
+
+    /// Validates user-entered text as a backend base URL: scheme must be http/https and a host is
+    /// required. Whitespace and trailing slashes are stripped; query/fragment are rejected because
+    /// the client appends paths to this base.
+    public static func validatedBackendURL(_ raw: String) throws -> URL {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { throw BackendURLValidationError.empty }
+        while text.hasSuffix("/") { text.removeLast() }
+        guard text.contains("://"), let comps = URLComponents(string: text) else {
+            throw BackendURLValidationError.malformed
+        }
+        guard let scheme = comps.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
+            throw BackendURLValidationError.unsupportedScheme(comps.scheme ?? "")
+        }
+        guard let host = comps.host, !host.isEmpty else { throw BackendURLValidationError.missingHost }
+        guard comps.query == nil, comps.fragment == nil else { throw BackendURLValidationError.malformed }
+        var normalized = comps
+        normalized.scheme = scheme
+        guard let url = normalized.url else { throw BackendURLValidationError.malformed }
+        return url
+    }
+
+    /// Persists the user's choice so `resolve()` picks it up on the next launch. Callers rebuild
+    /// their live session immediately (`AppModel.setBackendURL` / `WatchModel.setBackendURL`).
+    public static func saveBackendURLOverride(_ url: URL, defaults: UserDefaults = .standard) {
+        defaults.set(url.absoluteString, forKey: Keys.backendBaseURLOverride)
+    }
+
+    /// Whether the user (or an adopted phone snapshot) has already chosen a URL on this device.
+    public static func hasBackendURLOverride(defaults: UserDefaults = .standard) -> Bool {
+        guard let s = defaults.string(forKey: Keys.backendBaseURLOverride) else { return false }
+        return !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+}
+
+/// Why a typed backend URL was rejected, with copy the entry screens show inline.
+public enum BackendURLValidationError: Error, Sendable, Equatable {
+    case empty
+    case malformed
+    case unsupportedScheme(String)
+    case missingHost
+
+    public var userMessage: String {
+        switch self {
+        case .empty: return "Enter the backend URL, e.g. https://my-pc.tailnet.ts.net"
+        case .malformed: return "That isn't a valid URL. Include the scheme, e.g. https://host:8077"
+        case .unsupportedScheme(let s):
+            return "Unsupported scheme \"\(s)\". Use https:// (or http:// for localhost only)."
+        case .missingHost: return "The URL needs a host name, e.g. https://my-pc.tailnet.ts.net"
+        }
+    }
 }
 
 /// Shared JSON coders configured for the contract wire format: ISO-8601 with fractional

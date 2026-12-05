@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'review/**']
   pull_request:
 
 permissions:
@@ -97,11 +97,68 @@ jobs:
           sys.exit(1 if failed else 0)
           PY
 
+  # Live end-to-end proof (BUILD_SPEC §14): scripts/e2e_demo.py starts the backend and
+  # the worker as real processes on this runner, drives the full task lifecycle on a
+  # disposable git repo (mock adapter, no credentials) and exits non-zero on any failed check.
+  e2e:
+    name: e2e (backend + worker, mock adapter)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            services/backend/pyproject.toml
+            services/pc-worker/pyproject.toml
+      - name: Install both services
+        run: |
+          python -m pip install -e "services/backend[dev]"
+          python -m pip install -e "services/pc-worker[dev]"
+      - name: Git identity (the worker commits on per-attempt branches)
+        run: |
+          git config --global user.email "ci@example.invalid"
+          git config --global user.name "CI e2e"
+          git config --global init.defaultBranch main
+      - name: Run the end-to-end demo
+        run: python scripts/e2e_demo.py
+      - name: Keep the backend + worker logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-logs
+          path: var/e2e-*.log
+          if-no-files-found: ignore
+
+  # Host-side Swift tests for the shared AssistantKit package (BUILD_SPEC §14). The repo
+  # is public, so macOS minutes are free. The iOS/watchOS app targets still build only in
+  # ios-testflight.yml; the physical Watch smoke test stays manual (docs/release-checklist.md).
+  apple-host-tests:
+    name: apple (swift test AssistantKit)
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select Xcode (pin to newest 26.x on the image)
+        run: |
+          X=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1)
+          [ -z "$X" ] && X=$(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V | tail -1)
+          [ -z "$X" ] && { echo "No Xcode found on runner"; exit 1; }
+          sudo xcode-select -s "$X"
+          xcodebuild -version
+          swift --version
+
+      - name: swift test
+        run: swift test --package-path apps/apple/AssistantKit
+
   # Required-status aggregator: point branch protection at this single check.
   ci-ok:
     name: ci-ok
     if: always()
-    needs: [backend, worker, contracts-lint]
+    needs: [backend, worker, contracts-lint, e2e, apple-host-tests]
     runs-on: ubuntu-latest
     steps:
       - name: Fail if any required job failed or was cancelled
@@ -109,26 +166,3 @@ jobs:
           if [ "${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}" = "true" ]; then
             echo "A required job failed"; exit 1
           fi
-
-  # ---------------------------------------------------------------------------
-  # Apple build is intentionally NOT part of Linux CI. Stub for a macOS runner.
-  # Enable once apps/apple/ has a committed Xcode project and signing is settled.
-  # Never put certificates, provisioning profiles or API keys in this file;
-  # use GitHub encrypted secrets or Xcode Cloud instead.
-  # ---------------------------------------------------------------------------
-  # apple:
-  #   name: apple (xcodebuild test)
-  #   runs-on: macos-latest
-  #   steps:
-  #     - uses: actions/checkout@v4
-  #     - name: Test AssistantKit package
-  #       run: swift test --package-path apps/apple/AssistantKit
-  #     - name: Test iOS app
-  #       run: |
-  #         xcodebuild test \
-  #           -project apps/apple/PersonalAssistant.xcodeproj \
-  #           -scheme PersonalAssistant \
-  #           -destination 'platform=iOS Simulator,name=iPhone 15' \
-  #           CODE_SIGNING_ALLOWED=NO
-  #     # watchOS scheme similarly, with a watchOS Simulator destination.
-  #     # Physical Watch SE 2 smoke test stays manual (docs/release-checklist.md).

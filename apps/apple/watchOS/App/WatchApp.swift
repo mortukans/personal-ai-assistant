@@ -11,6 +11,7 @@ import AssistantKit
 struct WatchApp: App {
     @WKApplicationDelegateAdaptor(WatchDelegate.self) private var delegate
     @StateObject private var model = WatchModel()
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some Scene {
         WindowGroup {
@@ -18,11 +19,17 @@ struct WatchApp: App {
                 .environmentObject(model)
                 .task { await model.bootstrap() }
                 .onAppear { delegate.model = model }
+                // Poll every ~10 s only while the app is active; the loop is cancelled otherwise.
+                // Leaving the foreground schedules the next background refresh (~15 min, §13).
+                .onChange(of: scenePhase, initial: true) { _, phase in
+                    model.setActive(phase == .active)
+                    if phase != .active { model.scheduleBackgroundRefresh() }
+                }
         }
-        // watchOS background refetch on a silent push / scheduled refresh. We always re-fetch
-        // authoritative state from the backend; the WCSession snapshot is never the source of truth.
-        .backgroundTask(.appRefresh("refresh")) {
-            await model.backgroundRefresh()
-        }
+        // Background refresh is delivered ONLY through `WatchDelegate.handle(_:)` as a
+        // `WKApplicationRefreshBackgroundTask` (the task `WKApplication.scheduleBackgroundRefresh`
+        // produces has no identifier, so SwiftUI's identifier-based `.backgroundTask(.appRefresh(id))`
+        // would never match it, and registering both would race for the same task). The delegate
+        // path is the documented WatchKit one and also covers the URL-session completion case.
     }
 }

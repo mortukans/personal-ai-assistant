@@ -20,6 +20,13 @@ struct AssistantChatView: View {
                     BannerView(text: banner) { vm.banner = nil }
                 }
                 transcript
+                if let proposed = vm.proposedTask {
+                    ProposedTaskCard(proposed: proposed, busy: vm.creatingTask,
+                                     create: { await vm.createProposedTask() },
+                                     dismiss: { vm.dismissProposedTask() })
+                        .padding(.horizontal)
+                        .padding(.bottom, 8)
+                }
                 composer
             }
             .navigationTitle("Assistant")
@@ -130,6 +137,55 @@ private struct MessageBubble: View {
     }
     private var bubbleColor: Color {
         message.role == .user ? Color.accentColor : Color(.secondarySystemBackground)
+    }
+}
+
+/// Inline card for a task the assistant proposed (BUILD_SPEC §13). Shows exactly what would be
+/// created — project, instruction, capabilities, runtime cap, review flag — and only
+/// **Create task** sends `POST /v1/tasks`; **Dismiss** creates nothing.
+struct ProposedTaskCard: View {
+    let proposed: ProposedTask
+    let busy: Bool
+    let create: () async -> Void
+    let dismiss: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label("Proposed task", systemImage: "hammer")
+                .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+            Text(proposed.displayLine)
+                .font(.subheadline.weight(.semibold))
+                .fixedSize(horizontal: false, vertical: true)
+            if let reason = proposed.reason, !reason.isEmpty {
+                Text(reason).font(.caption).foregroundStyle(.secondary)
+            }
+            HStack(spacing: 6) {
+                ForEach(proposed.requestedCapabilities, id: \.self) { cap in
+                    Text(cap.displayName).font(.caption2)
+                        .padding(.horizontal, 6).padding(.vertical, 2)
+                        .background(cap.riskClass.tint.opacity(0.15), in: Capsule())
+                }
+            }
+            Text("Cap \(proposed.maxRuntimeSeconds / 60) min · \(proposed.requiresReview ? "review required" : "no review")")
+                .font(.caption2).foregroundStyle(.secondary)
+            HStack {
+                Button(role: .cancel) { dismiss() } label: {
+                    Text("Dismiss").frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .disabled(busy)
+                Button { Task { await create() } } label: {
+                    if busy { ProgressView().frame(maxWidth: .infinity) }
+                    else { Text("Create task").frame(maxWidth: .infinity) }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(busy)
+            }
+        }
+        .padding()
+        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14))
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Proposed task: \(proposed.displayLine)")
     }
 }
 
