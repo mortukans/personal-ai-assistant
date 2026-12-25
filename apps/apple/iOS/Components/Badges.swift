@@ -6,6 +6,7 @@ struct StateChip: View {
     let state: TaskState
     var body: some View {
         Label(state.displayName, systemImage: state.systemImage)
+            .labelStyle(.titleAndIcon)   // a List row otherwise reserves its own icon column
             .font(.caption.weight(.semibold))
             .padding(.horizontal, 8).padding(.vertical, 4)
             .background(state.tint.opacity(0.15), in: Capsule())
@@ -19,6 +20,7 @@ struct RiskBadge: View {
     let risk: RiskClass
     var body: some View {
         Label(risk.displayName, systemImage: risk.isSensitive ? "lock.fill" : "shield")
+            .labelStyle(.titleAndIcon)   // a List row otherwise reserves its own icon column
             .font(.caption2.weight(.semibold))
             .padding(.horizontal, 6).padding(.vertical, 3)
             .background(risk.tint.opacity(0.15), in: Capsule())

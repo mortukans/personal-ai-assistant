@@ -53,6 +53,7 @@ struct ApprovalCard: View {
                 .disabled(expired || busy)
             }
         }
+        .labelStyle(.titleAndIcon)   // in a List the icons would take the accent colour (blue on blue)
         .padding()
         .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14))
         .onReceive(ticker) { now = $0 }
