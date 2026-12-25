@@ -5,9 +5,7 @@ import XCTest
 /// push → chat → come back from the background → revoke this phone. Started by
 /// `scripts/ui_smoke.py`, which passes a fresh pairing code in PAIR_CODE.
 final class PhoneJourneyTests: XCTestCase {
-    private let app = XCUIApplication()
-
-    override func setUp() { continueAfterFailure = false }
+    @MainActor private lazy var app = XCUIApplication()
 
     @MainActor private func shot(_ name: String) {
         let a = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
@@ -17,7 +15,7 @@ final class PhoneJourneyTests: XCTestCase {
 
     @MainActor private func field(_ text: String) -> XCUIElement {
         app.descendants(matching: .any).matching(NSPredicate(
-            format: "(elementType == %d OR elementType == %d) AND (placeholderValue == %@ OR label == %@)",
+            format: "(elementType == %lu OR elementType == %lu) AND (placeholderValue == %@ OR label == %@)",
             XCUIElement.ElementType.textField.rawValue, XCUIElement.ElementType.textView.rawValue, text, text)).firstMatch
     }
 
@@ -48,12 +46,13 @@ final class PhoneJourneyTests: XCTestCase {
         app.navigationBars.buttons["New task"].firstMatch.tap()
         see("Runs on")
         type(instruction, into: "Task instruction")
-        extra.forEach(turnOn)
+        for capability in extra { turnOn(capability) }
         app.navigationBars.buttons["Create"].tap()
     }
 
     @MainActor
     func testPairRunApproveChatReopenRevoke() throws {
+        continueAfterFailure = false
         let code = try XCTUnwrap(ProcessInfo.processInfo.environment["PAIR_CODE"], "run through scripts/ui_smoke.py")
         app.launch()
 

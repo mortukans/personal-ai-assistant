@@ -75,13 +75,13 @@ final class WatchModel: ObservableObject {
     /// Revoked or expired session: show the pairing screen again. The watch has no sign-out button,
     /// so without this it stayed on "Your session expired" with no way to pair.
     private func observeSessionEnd() async {
-        let observed = session
-        await observed.tokens.setSessionEndedHandler { [weak self] in
+        let observed = ObjectIdentifier(session)   // not the session itself: its token provider keeps this closure
+        await session.tokens.setSessionEndedHandler { [weak self] in
             Task { @MainActor in
-                guard let self, self.session === observed else { return }
+                guard let self, ObjectIdentifier(self.session) == observed else { return }
                 self.recentTasks = []; self.pendingApprovals = []; self.seenApprovalIds = []
                 self.banner = nil
-                self.mic = self.makeMic(api: observed.api)
+                self.mic = self.makeMic(api: self.session.api)
                 self.authState = .unpaired
             }
         }

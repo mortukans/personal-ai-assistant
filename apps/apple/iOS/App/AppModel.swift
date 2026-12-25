@@ -106,10 +106,10 @@ final class AppModel: ObservableObject {
 
     /// Revoked or expired session: back to pairing instead of screens that can only fail.
     private func observeSessionEnd() async {
-        let observed = session
-        await observed.tokens.setSessionEndedHandler { [weak self] in
+        let observed = ObjectIdentifier(session)   // not the session itself: its token provider keeps this closure
+        await session.tokens.setSessionEndedHandler { [weak self] in
             Task { @MainActor in
-                guard let self, self.session === observed else { return }
+                guard let self, ObjectIdentifier(self.session) == observed else { return }
                 self.clearLocalState()
             }
         }
