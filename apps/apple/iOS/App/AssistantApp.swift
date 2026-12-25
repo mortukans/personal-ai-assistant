@@ -9,6 +9,7 @@ import AssistantKit
 struct AssistantApp: App {
     @UIApplicationDelegateAdaptor(PushDelegate.self) private var pushDelegate
     @StateObject private var model = AppModel()
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some Scene {
         WindowGroup {
@@ -16,6 +17,10 @@ struct AssistantApp: App {
                 .environmentObject(model)
                 .task { await model.bootstrap() }
                 .onAppear { pushDelegate.model = model }
+                // Reopening must show the real state (§0), not what was true when the app was left.
+                .onChange(of: scenePhase) { _, phase in
+                    if phase == .active { Task { await model.refreshAfterReopening() } }
+                }
         }
     }
 }

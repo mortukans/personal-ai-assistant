@@ -14,12 +14,12 @@ struct HomeView: View {
             List {
                 Section("Health") {
                     HealthRow(title: "Assistant backend",
-                              detail: model.health.map { "v\($0.version)" } ?? model.config.baseURL.host() ?? "—",
+                              detail: model.health.map { "v\($0.version)" } ?? "Not reachable: \(model.config.baseURL.host() ?? "—")",
                               ok: model.health != nil,
                               icon: "server.rack")
                     HealthRow(title: "PC worker",
                               detail: workerSummary,
-                              ok: model.workers.contains { $0.isOnline() },
+                              ok: model.health != nil && model.workers.contains { $0.isOnline() },
                               icon: "desktopcomputer")
                     HealthRow(title: "This iPhone",
                               detail: model.me?.device?.name ?? "Paired",
@@ -78,6 +78,7 @@ struct HomeView: View {
 
     private var workerSummary: String {
         guard let w = model.workers.first else { return "Not paired" }
+        if model.health == nil { return "Unknown: backend not reachable" }
         return w.isOnline() ? "Online · \(w.platform)" : "Last seen \(Format.ago(w.lastHeartbeat))"
     }
     private var watchSummary: String {

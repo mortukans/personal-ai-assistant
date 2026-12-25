@@ -167,7 +167,8 @@ final class AppModel: ObservableObject {
         if let w = await _workers { workers = w }
         if let d = await _devices { devices = d }
         if let m = await _me { me = m }
-        if let h = await _health { health = h }
+        let h = await _health
+        if h != nil || !Task.isCancelled { health = h }   // no answer = not healthy, never the old answer
         applyApprovals(await _approvals)
         publishWatchSnapshot()
     }
@@ -284,6 +285,12 @@ final class AppModel: ObservableObject {
     /// Silent-push / foreground refetch pattern (PUSH-01): a push is only a SIGNAL — always refetch
     /// authoritative state from the server. Never treat push payload as the data.
     func handlePushRefetch() async {
+        guard authState == .paired else { return }
+        await refreshAll()
+    }
+
+    /// The app became active again. Before bootstrap finished there is nothing to refresh yet.
+    func refreshAfterReopening() async {
         guard authState == .paired else { return }
         await refreshAll()
     }
