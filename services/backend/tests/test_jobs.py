@@ -48,6 +48,25 @@ def test_job_01_idempotent_create(env: Env):
     assert len(tasks) == 1  # exactly one task / one queue entry
 
 
+def test_job_01_replay_after_claim_returns_the_same_task(env: Env):
+    """A client that lost the reply re-sends; the worker may have claimed the task meanwhile."""
+    creds = env.bootstrap()
+    body = {
+        "client_request_id": new_uuid(),
+        "task_type": "coding.request",
+        "instruction": "fix the failing tests",
+        "requested_capabilities": ["read_repo"],
+    }
+    first = env.client.post("/v1/tasks", json=body, headers=Env.dev_headers(creds))
+    with env.session() as s:
+        worker = s.get(Worker, creds["worker_id"])
+        assert service.claim_next_task(s, worker, get_settings()) is not None
+        s.commit()
+    second = env.client.post("/v1/tasks", json=body, headers=Env.dev_headers(creds))
+    assert second.status_code == 200, second.text
+    assert second.json()["id"] == first.json()["id"]
+
+
 # --- JOB-03 -----------------------------------------------------------------
 
 def test_job_03_cancel_consistent_final_state(env: Env):

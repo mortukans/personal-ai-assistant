@@ -20,6 +20,8 @@ struct NewTaskView: View {
     @State private var loadingProjects = true
     @State private var busy = false
     @State private var error: String?
+    /// The last body sent; an unchanged second attempt reuses its idempotency key.
+    @State private var lastAttempt: TaskCreate?
 
     private var selectedProject: Project? { projects.first { $0.id == projectId } }
     private var selectedWorker: Worker? { model.workers.first { $0.id == selectedProject?.workerId } }
@@ -146,14 +148,15 @@ struct NewTaskView: View {
         // Stable, contract-ordered capability list (allCases order) from the toggle set.
         let caps = Capability.allCases.filter { capabilities.contains($0) }
         // The worker is the project's; the backend validates both belong to this user (§10).
-        // `TaskCreate` mints a fresh `client_request_id` per composer submit.
+        // `retrying` keeps the `client_request_id` when the same task is sent again after an error.
         let create = TaskCreate(projectId: project.id,
                                 workerId: project.workerId,
                                 taskType: .codingRequest,
                                 instruction: text,
                                 requestedCapabilities: caps,
                                 maxRuntimeSeconds: runtimeMinutes * 60,
-                                requiresReview: requiresReview)
+                                requiresReview: requiresReview).retrying(lastAttempt)
+        lastAttempt = create
         let outcome = await model.taskStore.submit(create)
         switch outcome {
         case .submitted(let id):

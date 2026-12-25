@@ -80,6 +80,18 @@ public struct TaskCreate: Codable, Sendable, Hashable {
         self.requiresReview = requiresReview
     }
 
+    /// The body to send when the user taps Create again. If nothing was edited since `previous`, its
+    /// `client_request_id` is kept: after a lost reply or a timeout the server may already have the
+    /// task, and a new id would run the same work twice.
+    public func retrying(_ previous: TaskCreate?) -> TaskCreate {
+        guard let previous else { return self }
+        let same = TaskCreate(clientRequestId: previous.clientRequestId, projectId: projectId, workerId: workerId,
+                              taskType: taskType, instruction: instruction,
+                              requestedCapabilities: requestedCapabilities,
+                              maxRuntimeSeconds: maxRuntimeSeconds, requiresReview: requiresReview)
+        return same == previous ? previous : self
+    }
+
     /// Build the `POST /v1/tasks` body from an assistant-proposed task once the user confirmed it
     /// (BUILD_SPEC §13). The client mints its OWN `client_request_id` (fresh UUID by default); the
     /// turn's id is never reused. `workerId` is optional: the backend binds a project task to the

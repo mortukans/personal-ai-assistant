@@ -159,7 +159,8 @@ def _same_payload(task: Task, body) -> bool:
     return (
         (task.instruction or "") == (body.instruction or "")
         and task.project_id == body.project_id
-        and task.worker_id == body.worker_id
+        # The claim fills in worker_id, so a replay that named no worker still matches.
+        and (body.worker_id is None or task.worker_id in (None, body.worker_id))
         and task.type == body.task_type
         and sorted(_caps_list(task.requested_capabilities))
         == sorted(body.requested_capabilities)

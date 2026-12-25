@@ -1,4 +1,5 @@
 import SwiftUI
+import Combine
 import AVFoundation
 import AssistantKit
 
@@ -26,6 +27,9 @@ final class ChatViewModel: ObservableObject {
     /// Called after the server confirmed a task created from a proposal (AppModel refreshes Tasks).
     private let onTaskCreated: @MainActor () async -> Void
     private var player: AVAudioPlayer?
+    /// The last task body sent, so a second tap after an error cannot create the task twice.
+    private var lastCreateAttempt: TaskCreate?
+    private var recorderChanges: AnyCancellable?
 
     init(api: APIClient,
          voiceEnabled: @escaping @MainActor () -> Bool,
@@ -99,9 +103,12 @@ final class ChatViewModel: ObservableObject {
         guard let proposed = proposedTask, !creatingTask else { return }
         creatingTask = true; defer { creatingTask = false }
         let create = TaskCreate(from: proposed, workerId: workerForProject(proposed.projectId))
+            .retrying(lastCreateAttempt)
+        lastCreateAttempt = create
         do {
             let task = try await api.createTask(create)
             proposedTask = nil
+            lastCreateAttempt = nil     // the same proposal later on is a new task
             banner = "Task created · \(task.id.prefix(8))"
             await onTaskCreated()
         } catch let e as APIError {

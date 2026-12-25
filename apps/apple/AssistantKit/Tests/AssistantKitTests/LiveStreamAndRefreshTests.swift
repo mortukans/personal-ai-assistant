@@ -153,4 +153,14 @@ final class LiveStreamAndRefreshTests: XCTestCase {
         try await provider.signOut()
         await fulfillment(of: [ended], timeout: 0.2)
     }
+
+    func testSecondAttemptKeepsTheIdempotencyKeyOnlyWhenUnchanged() {
+        func body(_ text: String) -> TaskCreate {
+            TaskCreate(projectId: "p1", workerId: "w1", taskType: .codingRequest, instruction: text)
+        }
+        let first = body("fix")
+        XCTAssertEqual(body("fix").retrying(first).clientRequestId, first.clientRequestId)
+        XCTAssertNotEqual(body("fix it").retrying(first).clientRequestId, first.clientRequestId)
+        XCTAssertNotEqual(body("fix").retrying(nil).clientRequestId, first.clientRequestId)
+    }
 }
