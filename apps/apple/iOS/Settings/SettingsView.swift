@@ -44,16 +44,17 @@ struct SettingsView: View {
 
                 Section("Privacy & memory") {
                     Stepper("Memory retention: \(retentionDays) days", value: $retentionDays, in: 1...365)
-                    Text("Conversations and transcripts older than this are purged on the backend.")
+                        .disabled(true)
+                    Text("Not available yet: the backend keeps conversations until you use \"Delete all my data\". Voice clips are not stored unless the backend is configured to.")
                         .font(.caption2).foregroundStyle(.secondary)
                 }
 
                 Section("Voice & notifications") {
                     Toggle("Voice input enabled", isOn: $model.voiceEnabled)
                     Toggle("Mute spoken replies", isOn: $muted)
-                    Toggle("Push notifications", isOn: $model.pushEnabled)
+                    Toggle("Push notifications", isOn: .constant(false)).disabled(true)
                     LabeledContent("APNs token", value: model.pushStatus.summary)
-                    Text("Push is only a signal to refresh; task data is always fetched securely from the backend. The token is registered with the backend once this iPhone is paired.")
+                    Text("Push is not available in this build yet. The app refreshes when you open it.")
                         .font(.caption2).foregroundStyle(.secondary)
                 }
 

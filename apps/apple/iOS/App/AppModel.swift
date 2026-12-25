@@ -27,8 +27,9 @@ final class AppModel: ObservableObject {
     @Published private(set) var pendingApprovals: [Approval] = []
 
     // Feature flags / privacy toggles (persisted locally; privacy copy in Settings).
-    @Published var voiceEnabled: Bool = true
-    @Published var pushEnabled: Bool = true
+    @Published var voiceEnabled: Bool = UserDefaults.standard.object(forKey: "voiceEnabled") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(voiceEnabled, forKey: "voiceEnabled") }
+    }
 
     /// Honest APNs registration state (PUSH-01). The token is registered with the backend once the
     /// device is paired and again right after pairing; failures are shown, never hidden.
