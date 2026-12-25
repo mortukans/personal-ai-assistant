@@ -51,7 +51,13 @@ final class ChatViewModel: ObservableObject {
             // Resume the newest conversation; the first turn creates one when there is none.
             conversationId = (try? await api.conversations())?.first?.id
         }
-        if let id = conversationId { messages = (try? await api.messages(conversationId: id)) ?? [] }
+        // Runs on every visit to the tab. Offline, or while a turn is in flight, the server copy is
+        // missing or older than what is on screen, so it must not replace it.
+        let shown = messages
+        if let id = conversationId, !sending, let fetched = try? await api.messages(conversationId: id),
+           !sending, messages == shown {
+            messages = fetched
+        }
     }
 
     func refreshVoiceMode() {
