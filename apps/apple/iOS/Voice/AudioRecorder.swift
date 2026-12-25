@@ -64,7 +64,12 @@ final class AudioRecorder: NSObject, ObservableObject {
         let r = try AVAudioRecorder(url: url, settings: settings)
         r.isMeteringEnabled = true
         r.delegate = self
-        r.record(forDuration: maxDuration)      // hard cap so a stuck recorder can't run forever
+        // Hard cap so a stuck recorder can't run forever. False = could not start (e.g. during a call).
+        guard r.record(forDuration: maxDuration) else {
+            try? FileManager.default.removeItem(at: url)
+            try? session.setActive(false, options: .notifyOthersOnDeactivation)
+            throw CocoaError(.featureUnsupported)
+        }
         self.recorder = r
         self.fileURL = url
         self.stopRequested = false

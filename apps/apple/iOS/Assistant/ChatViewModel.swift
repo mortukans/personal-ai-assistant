@@ -39,6 +39,8 @@ final class ChatViewModel: ObservableObject {
         self.voiceEnabled = voiceEnabled
         self.workerForProject = workerForProject
         self.onTaskCreated = onTaskCreated
+        // The recorder is a nested ObservableObject; without this its timer and meter never redraw.
+        recorderChanges = recorder.objectWillChange.sink { [weak self] in self?.objectWillChange.send() }
         // The cap ended the recording: continue exactly like a manual stop (transcript → draft).
         recorder.onAutoStop = { [weak self] url in
             Task { @MainActor in await self?.handleAutoStop(url) }
@@ -134,13 +136,17 @@ final class ChatViewModel: ObservableObject {
         case .requestPermission:
             let granted = await AudioRecorder.requestPermission()
             voiceMode = VoiceFallbackPolicy.mode(permission: granted, voiceFeatureEnabled: voiceEnabled())
-            if granted == .granted { try? recorder.start() }
+            if granted == .granted { beginRecording() }
         case .voiceAvailable:
-            do { try recorder.start() }
-            catch { banner = "Microphone unavailable — type your request instead." }
+            beginRecording()
         case .textOnlyFallback(let reason):
             banner = reason
         }
+    }
+
+    private func beginRecording() {
+        do { try recorder.start() }
+        catch { banner = "Microphone unavailable — type your request instead." }
     }
 
     /// Stops recording, uploads for transcription, and puts the transcript in the draft field so the

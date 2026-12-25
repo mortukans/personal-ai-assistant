@@ -1,4 +1,5 @@
 import SwiftUI
+import Combine
 import AVFoundation
 import AssistantKit
 
@@ -25,6 +26,7 @@ final class WatchMicViewModel: ObservableObject {
     /// Called after the server confirmed a task created from a proposal (WatchModel refreshes).
     private let onTaskCreated: @MainActor () async -> Void
     private var player: AVAudioPlayer?
+    private var recorderChanges: AnyCancellable?
 
     init(api: APIClient, voiceEnabled: Bool = true,
          onTaskCreated: @escaping @MainActor () async -> Void = {}) {
@@ -32,6 +34,8 @@ final class WatchMicViewModel: ObservableObject {
         self.voiceEnabled = voiceEnabled
         self.onTaskCreated = onTaskCreated
         refreshVoiceMode()
+        // The recorder is a nested ObservableObject; without this its timer and meter never redraw.
+        recorderChanges = recorder.objectWillChange.sink { [weak self] in self?.objectWillChange.send() }
         // The cap ended the recording: continue exactly like a manual stop.
         recorder.onAutoStop = { [weak self] url in
             Task { @MainActor in await self?.handleAutoStop(url) }
