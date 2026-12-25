@@ -10,7 +10,8 @@ enum Format {
 
     static func ago(_ date: Date?) -> String {
         guard let date else { return "—" }
-        return relative.localizedString(for: date, relativeTo: Date())
+        // Something that just happened is "1s ago", never "in 0s" (or in the future when clocks differ).
+        return relative.localizedString(for: date, relativeTo: max(Date(), date.addingTimeInterval(1)))
     }
 }
 

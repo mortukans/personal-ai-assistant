@@ -128,7 +128,8 @@ struct TaskDetailView: View {
         }
     }
     @ViewBuilder private func capChips(_ caps: [Capability]) -> some View {
-        ForEach(caps, id: \.self) { c in RiskBadge(risk: c.riskClass) }
+        // Natural width: with five capabilities the row squeezed every label into one letter per line.
+        ForEach(caps, id: \.self) { c in RiskBadge(risk: c.riskClass).lineLimit(1).fixedSize() }
     }
 
     private func decide(_ approval: Approval, _ decision: ApprovalDecision) async {
