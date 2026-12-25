@@ -1,6 +1,6 @@
 # STATUS — what is real, what is verified, what is stubbed
 
-_Last updated: 2026-12-04. This file is deliberately honest: it distinguishes code that runs and was tested on this machine from source that still needs a Mac/device, and from scaffolds that need credentials or further work._
+_Last updated: 2026-12-25. This file is deliberately honest: it distinguishes code that runs and was tested on this machine from source that still needs a Mac/device, and from scaffolds that need credentials or further work._
 
 ## Verified on this machine (Windows, offline, no API keys)
 
@@ -53,9 +53,11 @@ A four-way independent review found ~45 issues, a dozen of which block any real 
 
 **Phase 6 implemented** (same branch): hardening. Backend: refresh-token expiry and reuse detection (reuse revokes every session of the device), worker token rotation with a grace window, `DELETE /v1/workers/{id}`, server-side pause/resume (kill switch honoured by the worker), rate limiting on the three unauthenticated routes, P-256 device public-key validation at pairing with a fingerprint on `DeviceOut`, audio upload cap + content-type allowlist + retention (clips not stored by default), push-token endpoint and a silent APNs sender (mock by default; sends on approvals and terminal states), task-list pagination, `TaskCreate` bounds, event-type allowlist, `GET /v1/me/export`, `DELETE /v1/me`. Worker: pause/revoke handling, `python -m worker.rotate`, keyring secret backend, mock failure/timeout modes only by explicit `[mock:…]` tags. Ops: Windows start-on-boot scripts (`infra/deployment/windows/`), CI now runs on `review/**`, the e2e proof and `swift test` on a macOS runner. Apple: real CryptoKit P-256 device key in the Keychain, push-token registration on both platforms, Pause/Resume/Remove for workers, Export/Delete my data, first WatchConnectivity snapshot no longer dropped. Contracts pass `openapi-spec-validator`; threat model, release checklist and runbooks rewritten to the implemented state. Verified here: backend **121**, worker **147**, e2e **35/35**; Apple adds 30+ host tests (compiled by CI). **Not enforced yet:** signature verification of the device key (identity evidence only). **Push needs the Push Notifications capability** on the App ID and profiles; until then APNs registration fails and Settings says so.
 
-## Known contract gaps (flagged by the infra pass; not yet added)
-- No `DELETE /v1/workers/{id}` (worker revoke) endpoint — runbook has a manual workaround.
-- No global kill-switch endpoint — the worker has a local kill-switch file; a server-side one is TODO.
+## Not there yet
+
+- No conversation retention: messages stay until "Delete all my data" (the Settings stepper is disabled and says so).
+- Push: the backend and app code exist, but the apps are built without the Push Notifications capability.
+- The app and Watch have not been used on real hardware against a real backend; the first run with the real Claude SDK is still to do.
 
 ## How to run everything
 
