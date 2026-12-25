@@ -9,6 +9,8 @@ struct TaskDetailView: View {
     @State private var showDiff = false
     /// Honest outcome of the last Retry tap (a retry is a NEW task; we say which, or why not).
     @State private var retryMessage: String?
+    /// Why Stop / Approve / Reject did not go through.
+    @State private var actionError: String?
 
     private var detail: TaskDetail? { model.taskStore.detailByID[taskId] }
     private var task: AssistantTask? { detail?.task ?? model.taskStore.tasks.first { $0.id == taskId } }
@@ -76,7 +78,7 @@ struct TaskDetailView: View {
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 if let task, !task.state.isTerminal {
-                    Button(role: .destructive) { Task { await model.taskStore.cancel(taskId) } } label: {
+                    Button(role: .destructive) { Task { await stop() } } label: {
                         Label("Stop", systemImage: "stop.circle")
                     }
                 }
@@ -95,8 +97,14 @@ struct TaskDetailView: View {
         } message: {
             Text(retryMessage ?? "")
         }
+        .alert("That didn't go through", isPresented: Binding(get: { actionError != nil }, set: { if !$0 { actionError = nil } })) {
+            Button("OK") { actionError = nil }
+        } message: {
+            Text(actionError ?? "")
+        }
         .task {
             await model.taskStore.loadDetail(taskId)
+            if Task.isCancelled { return }   // left already: onDisappear has run, nothing would stop the stream
             model.taskStore.startStreaming(taskId, sse: model.session.sse)
         }
         .onDisappear { model.taskStore.stopStreaming(taskId) }
@@ -124,9 +132,18 @@ struct TaskDetailView: View {
     }
 
     private func decide(_ approval: Approval, _ decision: ApprovalDecision) async {
-        _ = try? await model.session.api.decideApproval(approval.id, decision: decision, nonce: approval.nonce)
+        do {
+            _ = try await model.session.api.decideApproval(approval.id, decision: decision, nonce: approval.nonce)
+        } catch {
+            actionError = (error as? APIError)?.userMessage ?? error.localizedDescription
+        }
         await model.taskStore.loadDetail(taskId)   // always re-fetch; never assume success
         await model.refreshApprovals()             // keep Home's pending list truthful too
+    }
+
+    private func stop() async {
+        await model.taskStore.cancel(taskId)
+        actionError = model.taskStore.lastError?.userMessage
     }
 
     private func retry(_ task: AssistantTask) async {

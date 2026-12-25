@@ -8,6 +8,7 @@ struct HomeView: View {
     @State private var showComposer = false
     /// Set by the composer on a confirmed create; pushed onto `path` once the sheet is gone.
     @State private var createdTaskId: String?
+    @State private var decisionError: String?
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -48,7 +49,10 @@ struct HomeView: View {
                     Button { showComposer = true } label: {
                         Label("New task", systemImage: "plus.circle.fill")
                     }
-                    if model.taskStore.tasks.isEmpty {
+                    if model.taskStore.tasks.isEmpty, let e = model.taskStore.lastError {
+                        ContentUnavailableView("Couldn't load tasks", systemImage: "wifi.exclamationmark",
+                                               description: Text(e.userMessage))
+                    } else if model.taskStore.tasks.isEmpty {
                         ContentUnavailableView("No tasks yet", systemImage: "tray",
                                                description: Text("Send a coding task to your PC with New task."))
                     } else {
@@ -71,6 +75,11 @@ struct HomeView: View {
                 NewTaskView { createdTaskId = $0 }.environmentObject(model)
             }
             .refreshable { await model.refreshAll() }
+            .alert("That didn't go through", isPresented: Binding(get: { decisionError != nil }, set: { if !$0 { decisionError = nil } })) {
+                Button("OK") { decisionError = nil }
+            } message: {
+                Text(decisionError ?? "")
+            }
             // Approvals are time-boxed: re-fetch the pending list whenever Home comes on screen.
             .task { if model.authState == .paired { await model.refreshApprovals() } }
         }
@@ -97,7 +106,8 @@ struct HomeView: View {
         do {
             _ = try await model.session.api.decideApproval(approval.id, decision: decision, nonce: approval.nonce)
         } catch {
-            // A 409 (stale/expired/replayed) refreshes the card; never assume success.
+            // E.g. offline, or a 409 (stale/expired/replayed); the refresh below shows the real state.
+            decisionError = (error as? APIError)?.userMessage ?? error.localizedDescription
         }
         // Always re-fetch authoritative state: the task detail AND the pending list.
         await model.taskStore.loadDetail(approval.taskId)

@@ -26,7 +26,10 @@ struct TasksView: View {
                 }
             }
             .overlay {
-                if filtered.isEmpty {
+                if model.taskStore.tasks.isEmpty, let e = model.taskStore.lastError {
+                    ContentUnavailableView("Couldn't load tasks", systemImage: "wifi.exclamationmark",
+                                           description: Text(e.userMessage))
+                } else if filtered.isEmpty {
                     ContentUnavailableView("No tasks", systemImage: "tray",
                                            description: Text("Tap + to send a coding task to your PC."))
                 }
