@@ -142,6 +142,19 @@ public enum EventType: RawRepresentable, Sendable, Hashable {
 }
 
 /// Approval decision. Matches openapi `decision` enum.
+extension EventType {
+    /// Whether the task's state (and so its detail: approval, result, branch) changed with this event.
+    public var changesTaskState: Bool {
+        switch self {
+        case .validated, .queued, .claimed, .started, .awaitingApproval, .approvalDecided,
+             .completed, .failed, .canceled:
+            return true
+        case .created, .progress, .analyzing, .modifying, .testRunCompleted, .diffReady, .unknown:
+            return false
+        }
+    }
+}
+
 public enum ApprovalDecision: String, Codable, Sendable, Hashable {
     case approved
     case rejected

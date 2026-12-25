@@ -44,20 +44,15 @@ public struct SSEClient: Sendable {
                         throw APIError.unauthorized
                     }
 
-                    var dataBuffer = ""
+                    // `AsyncBytes.lines` DROPS empty lines, so the blank line that ends an SSE frame
+                    // never arrives here. The backend writes each event as one `data:` line holding
+                    // the whole JSON (`sse_frame`), so every `data:` line is dispatched at once.
+                    // `event:`, `id:` and comment lines are ignored; the payload carries type+sequence.
                     for try await line in bytes.lines {
                         if Task.isCancelled { break }
-                        if line.isEmpty {
-                            // Dispatch on blank line (end of one SSE event).
-                            if let event = Self.decodeEvent(from: dataBuffer) {
-                                continuation.yield(event)
-                            }
-                            dataBuffer = ""
-                        } else if line.hasPrefix("data:") {
-                            let payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
-                            dataBuffer += payload
-                        }
-                        // `event:` and `id:` lines are ignored; our payload carries its own type+sequence.
+                        guard line.hasPrefix("data:") else { continue }
+                        let payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
+                        if let event = Self.decodeEvent(from: payload) { continuation.yield(event) }
                     }
                     continuation.finish()
                 } catch is CancellationError {

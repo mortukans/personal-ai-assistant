@@ -114,8 +114,9 @@ public final class TaskStore: ObservableObject {
                     for try await event in sse.stream(taskId: id, after: cursor) {
                         if Task.isCancelled { return }
                         self.merge(events: [event], for: id)
-                        if event.type == .completed || event.type == .failed || event.type == .canceled {
-                            // Terminal event: refresh the authoritative detail (result/branch).
+                        if event.type.changesTaskState {
+                            // State, approval card, result and branch live in the detail, not in the
+                            // event: re-fetch it, because the stream stays open until the task ends.
                             await self.loadDetail(id)
                         }
                     }
