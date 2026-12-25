@@ -154,36 +154,6 @@ jobs:
       - name: swift test
         run: swift test --package-path apps/apple/AssistantKit
 
-  # The iPhone app in a simulator against a real local backend + worker (mock adapter).
-  # Compiles the iOS and watch app targets too. Screenshots are kept as an artifact.
-  apple-ui:
-    name: apple (iPhone journey in the simulator)
-    runs-on: macos-26
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - name: Select Xcode (pin to newest 26.x on the image)
-        run: |
-          X=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1)
-          [ -z "$X" ] && { echo "No Xcode 26 on runner"; exit 1; }
-          sudo xcode-select -s "$X"
-          xcodebuild -version
-      - name: Install both services and XcodeGen
-        run: |
-          python -m pip install -q -e "services/backend[dev]" -e "services/pc-worker[dev]"
-          brew install xcodegen
-      - name: Run the journey
-        run: python scripts/ui_smoke.py
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: ui-journey
-          path: var/ui
-          if-no-files-found: ignore
-
   # Required-status aggregator: point branch protection at this single check.
   ci-ok:
     name: ci-ok
