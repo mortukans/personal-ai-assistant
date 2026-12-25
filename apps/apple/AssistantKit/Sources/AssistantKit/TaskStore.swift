@@ -136,6 +136,13 @@ public final class TaskStore: ObservableObject {
         streamTasks[id] = nil
     }
 
+    /// Ends every live stream; call before dropping the store (sign-out, other backend), otherwise
+    /// its loop would keep the store alive and keep calling the old session.
+    public func stopAllStreaming() {
+        streamTasks.values.forEach { $0.cancel() }
+        streamTasks = [:]
+    }
+
     // MARK: - Submit (idempotent; honest about confirmation)
 
     /// Create a task. Returns a `SubmissionOutcome` that is truthful about what reached the server.

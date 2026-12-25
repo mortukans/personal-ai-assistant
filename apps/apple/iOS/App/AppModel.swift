@@ -92,6 +92,7 @@ final class AppModel: ObservableObject {
 
     func bootstrap() async {
         PhoneConnectivity.shared.activate()   // opportunistic watch channel (never the data path)
+        await observeSessionEnd()
         if await session.isPaired() {
             authState = .paired
             await refreshAll()
@@ -99,6 +100,17 @@ final class AppModel: ObservableObject {
         } else {
             authState = .unpaired
             health = await tryFetch { try await session.api.health() }
+        }
+    }
+
+    /// Revoked or expired session: back to pairing instead of screens that can only fail.
+    private func observeSessionEnd() async {
+        let observed = session
+        await observed.tokens.setSessionEndedHandler { [weak self] in
+            Task { @MainActor in
+                guard let self, self.session === observed else { return }
+                self.clearLocalState()
+            }
         }
     }
 
@@ -113,6 +125,8 @@ final class AppModel: ObservableObject {
         config = newConfig
         let newSession = AssistantSession(config: newConfig, tokenStore: tokenStore)
         session = newSession
+        await observeSessionEnd()
+        taskStore.stopAllStreaming()
         taskStore = TaskStore(client: newSession.api)
         bindTaskStore()
         chat = makeChat(api: newSession.api)
@@ -218,6 +232,12 @@ final class AppModel: ObservableObject {
     }
 
     private func clearLocalState() {
+        // Fresh stores: the old ones hold this session's tasks and conversation id, which must not
+        // survive into the next pairing (after "Delete all my data" that conversation is gone).
+        taskStore.stopAllStreaming()
+        taskStore = TaskStore(client: session.api)
+        bindTaskStore()
+        chat = makeChat(api: session.api)
         me = nil; projects = []; workers = []; devices = []; pendingApprovals = []
         if case .registered = pushStatus { pushStatus = .tokenHeld }
         authState = .unpaired

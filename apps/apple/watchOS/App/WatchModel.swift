@@ -61,6 +61,7 @@ final class WatchModel: ObservableObject {
     }
 
     func bootstrap() async {
+        await observeSessionEnd()
         if await session.isPaired() {
             authState = .paired
             await refresh()
@@ -68,6 +69,21 @@ final class WatchModel: ObservableObject {
         } else {
             // Seed from the opportunistic snapshot if present, but we still need to pair to act.
             authState = .unpaired
+        }
+    }
+
+    /// Revoked or expired session: show the pairing screen again. The watch has no sign-out button,
+    /// so without this it stayed on "Your session expired" with no way to pair.
+    private func observeSessionEnd() async {
+        let observed = session
+        await observed.tokens.setSessionEndedHandler { [weak self] in
+            Task { @MainActor in
+                guard let self, self.session === observed else { return }
+                self.recentTasks = []; self.pendingApprovals = []; self.seenApprovalIds = []
+                self.banner = nil
+                self.mic = self.makeMic(api: observed.api)
+                self.authState = .unpaired
+            }
         }
     }
 
@@ -145,6 +161,7 @@ final class WatchModel: ObservableObject {
         config = newConfig
         let newSession = AssistantSession(config: newConfig, tokenStore: tokenStore)
         session = newSession
+        await observeSessionEnd()
         mic = makeMic(api: newSession.api)
         recentTasks = []; pendingApprovals = []; banner = nil; seenApprovalIds = []
         if authState == .paired { await refresh() }
