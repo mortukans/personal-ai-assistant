@@ -10,6 +10,7 @@ struct ConnectionsView: View {
     /// The worker whose removal is awaiting confirmation (drives the dialog).
     @State private var workerToRemove: Worker?
     @State private var workerActionError: String?
+    @State private var deviceToRevoke: Device?
     @State private var busyWorkerId: String?
 
     var body: some View {
@@ -82,8 +83,10 @@ struct ConnectionsView: View {
                             }
                             Spacer()
                             if device.isActive {
-                                Button("Revoke", role: .destructive) { Task { await revoke(device) } }
+                                // Borderless: a default-style button makes the whole List row tappable.
+                                Button("Revoke", role: .destructive) { deviceToRevoke = device }
                                     .font(.caption)
+                                    .buttonStyle(.borderless)
                             } else {
                                 Text("Revoked").font(.caption).foregroundStyle(.red)
                             }
@@ -118,6 +121,20 @@ struct ConnectionsView: View {
                 Button("Cancel", role: .cancel) { workerToRemove = nil }
             } message: { worker in
                 Text("\(worker.name) will stop being able to talk to the backend immediately; its token is revoked. Any task it is running returns to the queue. Pair it again to use it.")
+            }
+            .confirmationDialog(
+                "Revoke this device?",
+                isPresented: Binding(get: { deviceToRevoke != nil },
+                                     set: { if !$0 { deviceToRevoke = nil } }),
+                titleVisibility: .visible,
+                presenting: deviceToRevoke
+            ) { device in
+                Button("Revoke \(device.name)", role: .destructive) { Task { await revoke(device) } }
+                Button("Cancel", role: .cancel) { deviceToRevoke = nil }
+            } message: { device in
+                Text(device.id == model.me?.device?.id
+                     ? "This is the iPhone you are holding. It is signed out and has to be paired again."
+                     : "\(device.name) is signed out immediately and has to be paired again.")
             }
         }
     }
