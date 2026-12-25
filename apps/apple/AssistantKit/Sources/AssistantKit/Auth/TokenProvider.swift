@@ -11,6 +11,7 @@ public actor TokenProvider {
     private let transport: Transport
     private var cached: TokenPair?
     private var inFlight: Task<TokenPair, Error>?
+    private var onSessionEnded: (@Sendable () -> Void)?
 
     public init(store: TokenStore, baseURL: URL, transport: Transport = URLSessionTransport()) {
         self.backingStore = store
@@ -28,11 +29,25 @@ public actor TokenProvider {
         cached = pair
     }
 
+    /// Called when the backend rejected the refresh token (revoked, expired) and the tokens were
+    /// cleared, so the app can leave its paired screens. Not called for a user's own `signOut()`.
+    public func setSessionEndedHandler(_ handler: @escaping @Sendable () -> Void) {
+        onSessionEnded = handler
+    }
+
     public func signOut() throws {
         try backingStore.clear()
         cached = nil
         inFlight?.cancel()
         inFlight = nil
+    }
+
+    /// The token to retry with after `rejected` got a 401. When another call already refreshed in
+    /// the meantime, its token is returned: refreshing again would rotate the session once more and
+    /// kill the token the other calls are using right now.
+    public func accessToken(replacing rejected: String) async throws -> String {
+        if inFlight == nil, let current = cached?.accessToken, current != rejected { return current }
+        return try await accessToken(forceRefresh: true)
     }
 
     /// Returns a valid access token, refreshing if `forceRefresh` or none cached.
@@ -56,11 +71,16 @@ public actor TokenProvider {
 
         do {
             let fresh = try await task.value
+            // Signed out (or paired anew) while the refresh was running: never bring the old session back.
+            guard cached?.refreshToken == refreshToken else { throw APIError.cancelled }
             try store(fresh)
             return fresh.accessToken
         } catch {
             // A failed refresh (401) means the session is dead; clear so the UI routes to onboarding.
-            if case APIError.unauthorized = error { try? signOut() }
+            if case APIError.unauthorized = error, cached?.refreshToken == refreshToken {
+                try? signOut()
+                onSessionEnded?()
+            }
             throw error
         }
     }

@@ -317,8 +317,10 @@ public final class APIClient: Sendable {
     private func perform(_ method: HTTPMethod, _ path: String, query: [URLQueryItem] = [],
                          authenticated: Bool, rawBody: Data?, contentType: String?, accept: String) async throws -> Data {
         var req = try makeRequest(method, path, query: query, rawBody: rawBody, contentType: contentType, accept: accept)
+        var sentToken = ""
         if authenticated {
             let token = try await tokens.accessToken()
+            sentToken = token
             req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
 
@@ -326,7 +328,7 @@ public final class APIClient: Sendable {
 
         if http.statusCode == 401 && authenticated {
             // AUTH-02: single refresh-and-retry.
-            let fresh = try await tokens.accessToken(forceRefresh: true)
+            let fresh = try await tokens.accessToken(replacing: sentToken)
             var retry = try makeRequest(method, path, query: query, rawBody: rawBody, contentType: contentType, accept: accept)
             retry.setValue("Bearer \(fresh)", forHTTPHeaderField: "Authorization")
             (data, http) = try await transport.send(retry)

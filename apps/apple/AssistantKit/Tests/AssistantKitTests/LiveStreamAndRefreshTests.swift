@@ -130,4 +130,27 @@ final class LiveStreamAndRefreshTests: XCTestCase {
         await store.loadDetail("t-1")
         XCTAssertNil(store.lastError)
     }
+
+    func testDeadSessionNotifiesTheAppOnce() async throws {
+        let stub = StubTransport()
+        stub.handler = { _ in StubTransport.Response(status: 401, body: Data()) }
+        let provider = tokens(stub)
+        let client = APIClient(config: config, tokens: provider, transport: stub)
+        let ended = expectation(description: "session ended")   // over-fulfilment fails the test
+        await provider.setSessionEndedHandler { ended.fulfill() }
+        _ = try? await client.me()
+        _ = try? await client.me()
+        await fulfillment(of: [ended], timeout: 2)
+        let paired = await provider.isPaired
+        XCTAssertFalse(paired)
+    }
+
+    func testOwnSignOutDoesNotReportADeadSession() async throws {
+        let provider = tokens(StubTransport())
+        let ended = expectation(description: "session ended")
+        ended.isInverted = true
+        await provider.setSessionEndedHandler { ended.fulfill() }
+        try await provider.signOut()
+        await fulfillment(of: [ended], timeout: 0.2)
+    }
 }
