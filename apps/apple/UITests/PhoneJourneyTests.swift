@@ -35,9 +35,26 @@ final class PhoneJourneyTests: XCTestCase {
         XCTAssertTrue(found, "never saw: \(part)")
     }
 
+    @MainActor private func drag(_ from: Double, _ to: Double) {
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: from))
+            .press(forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: to)))
+    }
+
+    /// Scrolling must put the keyboard away; it covers the tab bar and half of every form.
+    @MainActor private func dismissKeyboard() {
+        for _ in 0..<3 where app.keyboards.firstMatch.exists { drag(0.42, 0.25); _ = app.keyboards.firstMatch.waitForNonExistence(timeout: 2) }
+        XCTAssertFalse(app.keyboards.firstMatch.exists, "scrolling did not dismiss the keyboard")
+    }
+
+    /// Scrolls until the element is clear of the tab bar (`isHittable` ignores what floats above).
+    @MainActor private func reveal(_ e: XCUIElement) {
+        for _ in 0..<10 where !(e.exists && e.frame.maxY < app.frame.height * 0.86) { drag(0.6, 0.35) }
+        XCTAssertTrue(e.exists, "could not scroll to \(e)")
+    }
+
     @MainActor private func turnOn(_ capability: String) {
         let toggle = app.switches.matching(NSPredicate(format: "label CONTAINS %@", capability)).firstMatch
-        for _ in 0..<6 where !toggle.isHittable { app.swipeUp() }
+        reveal(toggle)
         toggle.coordinate(withNormalizedOffset: CGVector(dx: 0.93, dy: 0.5)).tap()
         XCTAssertEqual(toggle.value as? String, "1", "\(capability) did not switch on")
     }
@@ -46,6 +63,7 @@ final class PhoneJourneyTests: XCTestCase {
         app.navigationBars.buttons["New task"].firstMatch.tap()
         see("Runs on")
         type(instruction, into: "Task instruction")
+        dismissKeyboard()
         for capability in extra { turnOn(capability) }
         app.navigationBars.buttons["Create"].tap()
     }
@@ -102,6 +120,7 @@ final class PhoneJourneyTests: XCTestCase {
         type("what is 2+2", into: "Ask or instruct…")
         app.buttons["Send"].tap()
         see("Assistant: ")
+        dismissKeyboard()
         app.tabBars.buttons["Home"].tap()
         app.tabBars.buttons["Assistant"].tap()
         see("You: what is 2+2")
@@ -120,7 +139,7 @@ final class PhoneJourneyTests: XCTestCase {
         text("Connections").tap()
         let revoke = app.buttons["Revoke"].firstMatch
         XCTAssertTrue(revoke.waitForExistence(timeout: 15))
-        for _ in 0..<4 where !revoke.isHittable { app.swipeUp() }
+        reveal(revoke)
         shot("12-connections")
         text("Key ").tap()
         XCTAssertFalse(text("Revoke this device?").waitForExistence(timeout: 2), "tapping the row must do nothing")
