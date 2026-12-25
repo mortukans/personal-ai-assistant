@@ -197,6 +197,9 @@ final class WatchModel: ObservableObject {
             self.seenApprovalIds.formUnion(self.pendingApprovals.map(\.id))
             self.isOnline = true
             self.banner = nil
+        } catch APIError.cancelled {
+            // Swiping to another page cancels this request; keep what is on screen.
+        } catch is CancellationError {
         } catch APIError.offline {
             self.isOnline = false
             self.banner = "Offline — showing last known state."

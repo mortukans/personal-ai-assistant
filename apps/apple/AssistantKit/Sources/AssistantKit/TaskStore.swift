@@ -41,8 +41,8 @@ public final class TaskStore: ObservableObject {
             }
             self.lastError = nil
         } catch let e as APIError {
-            self.lastError = e
-        } catch { self.lastError = .transport(error.localizedDescription) }
+            note(e)
+        } catch { note(error) }
     }
 
     /// The list a screen should show for a state filter. Always derived from the UNFILTERED
@@ -64,8 +64,8 @@ public final class TaskStore: ObservableObject {
             // Seed the event buffer up to the latest sequence the server reports.
             await loadEvents(id, after: lastSequence(for: id))
             self.lastError = nil
-        } catch let e as APIError { self.lastError = e }
-        catch { self.lastError = .transport(error.localizedDescription) }
+        } catch let e as APIError { note(e) }
+        catch { note(error) }
     }
 
     /// Fetch events after our current cursor and merge, de-duplicating by `sequence`.
@@ -74,8 +74,8 @@ public final class TaskStore: ObservableObject {
         do {
             let incoming = try await client.events(taskId: id, after: cursor)
             merge(events: incoming, for: id)
-        } catch let e as APIError { self.lastError = e }
-        catch { self.lastError = .transport(error.localizedDescription) }
+        } catch let e as APIError { note(e) }
+        catch { note(error) }
     }
 
     /// Our highest contiguous sequence seen for a task (the reconnect cursor, §4).
@@ -163,15 +163,15 @@ public final class TaskStore: ObservableObject {
             } else {
                 drafts[create.clientRequestId] = nil
             }
-            if let e = error as? APIError { self.lastError = e }
+            note(error)
             return outcome
         }
     }
 
     public func cancel(_ id: String) async {
         do { try await client.cancelTask(id); await loadDetail(id) }
-        catch let e as APIError { self.lastError = e }
-        catch { self.lastError = .transport(error.localizedDescription) }
+        catch let e as APIError { note(e) }
+        catch { note(error) }
     }
 
     private func upsert(_ task: AssistantTask) {
