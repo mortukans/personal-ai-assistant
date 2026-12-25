@@ -23,6 +23,12 @@ public final class TaskStore: ObservableObject {
 
     public init(client: APIClient) { self.client = client }
 
+    /// Leaving a screen cancels its request; that is not a failure to show the user.
+    private func note(_ error: any Error) {
+        if error is CancellationError || (error as? APIError) == .cancelled { return }
+        lastError = (error as? APIError) ?? .transport(error.localizedDescription)
+    }
+
     // MARK: - Lists & details
 
     /// Refresh the list. `tasks` is the UNFILTERED source of truth: an unfiltered fetch replaces
@@ -40,8 +46,6 @@ public final class TaskStore: ObservableObject {
                 self.tasks = byID.values.sorted { $0.updatedAt > $1.updatedAt }
             }
             self.lastError = nil
-        } catch let e as APIError {
-            note(e)
         } catch { note(error) }
     }
 
@@ -64,8 +68,7 @@ public final class TaskStore: ObservableObject {
             // Seed the event buffer up to the latest sequence the server reports.
             await loadEvents(id, after: lastSequence(for: id))
             self.lastError = nil
-        } catch let e as APIError { note(e) }
-        catch { note(error) }
+        } catch { note(error) }
     }
 
     /// Fetch events after our current cursor and merge, de-duplicating by `sequence`.
@@ -74,8 +77,7 @@ public final class TaskStore: ObservableObject {
         do {
             let incoming = try await client.events(taskId: id, after: cursor)
             merge(events: incoming, for: id)
-        } catch let e as APIError { note(e) }
-        catch { note(error) }
+        } catch { note(error) }
     }
 
     /// Our highest contiguous sequence seen for a task (the reconnect cursor, §4).
@@ -170,7 +172,6 @@ public final class TaskStore: ObservableObject {
 
     public func cancel(_ id: String) async {
         do { try await client.cancelTask(id); await loadDetail(id) }
-        catch let e as APIError { note(e) }
         catch { note(error) }
     }
 
