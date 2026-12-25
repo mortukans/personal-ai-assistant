@@ -53,6 +53,8 @@ struct AssistantChatView: View {
                 }
                 .padding()
             }
+            // Return adds a line in the composer; without this the keyboard stays over the tab bar.
+            .scrollDismissesKeyboard(.immediately)
             .onChange(of: vm.messages.count) {
                 if let last = vm.messages.last { withAnimation { proxy.scrollTo(last.id, anchor: .bottom) } }
             }

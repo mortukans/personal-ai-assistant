@@ -96,6 +96,7 @@ struct NewTaskView: View {
                     Section { Text(error).font(.caption).foregroundStyle(.red) }
                 }
             }
+            .scrollDismissesKeyboard(.immediately)   // Return adds a line here, so nothing else hides it
             .navigationTitle("New task")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
